@@ -56,10 +56,10 @@ P300_WINDOW_S = (0.5, 2.0)
 # tal como describe el protocolo de grabacion.
 BASELINE_WINDOW_S = (0.0, 0.5)
 
-# Si True, a cada trial se le resta la media de su ventana de pre-estimulo
-# (por canal) antes de calcular cualquier caracteristica. Muy recomendado:
-# elimina el offset/deriva de linea base y hace comparables los trials entre si.
+# Si True, corrige cada trial usando la media de la ventana de pre-estimulo.
+# BASELINE_CORRECTION_MODE elige una media compartida o una media por canal.
 APPLY_BASELINE_CORRECTION = True
+BASELINE_CORRECTION_MODE = "per_channel"
 
 # Si True, se recorta cada trial a la ventana P300_WINDOW_S antes de extraer
 # caracteristicas (recomendado: la respuesta discriminativa esta ahi).

@@ -41,6 +41,10 @@ class BCIPredictor:
         self.use_p300_window_only = self.bundle.get("use_p300_window_only", False)
         self.p300_window_s = self.bundle.get("p300_window_s", (0.5, 1.2))
         self.apply_baseline = self.bundle.get("apply_baseline_correction", True)
+        self.baseline_correction_mode = self.bundle.get(
+            "baseline_correction_mode",
+            getattr(config, "BASELINE_CORRECTION_MODE", "per_channel"),
+        )
         self.baseline_window_s = self.bundle.get("baseline_window_s", (0.0, 0.5))
 
         # Filtros y ventaneo según data_loader.py
@@ -83,7 +87,12 @@ class BCIPredictor:
 
         # 2) Correccion de linea base
         if self.apply_baseline:
-            signals = apply_baseline_correction(signals, self.fs, self.baseline_window_s)
+            signals = apply_baseline_correction(
+                signals,
+                self.fs,
+                self.baseline_window_s,
+                mode=self.baseline_correction_mode,
+            )
 
         # 3) Normalizacion Z-score
         if self.apply_zscore:

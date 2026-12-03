@@ -69,6 +69,10 @@ class HierarchicalBCIPredictor:
         self.use_p300_window_only = self.bundle.get("use_p300_window_only", getattr(config, "USE_P300_WINDOW_ONLY", False))
         self.p300_window_s = self.bundle.get("p300_window_s", getattr(config, "P300_WINDOW_S", (0.5, 1.2)))
         self.apply_baseline = self.bundle.get("apply_baseline_correction", getattr(config, "APPLY_BASELINE_CORRECTION", True))
+        self.baseline_correction_mode = self.bundle.get(
+            "baseline_correction_mode",
+            getattr(config, "BASELINE_CORRECTION_MODE", "per_channel"),
+        )
         self.baseline_window_s = self.bundle.get("baseline_window_s", getattr(config, "BASELINE_WINDOW_S", (0.0, 0.5)))
         self.log_transform_power = self.bundle.get("log_transform_power", True)
 
@@ -248,7 +252,12 @@ class HierarchicalBCIPredictor:
 
         # 2) Correccion de linea base
         if self.apply_baseline:
-            signals = apply_baseline_correction(signals, self.fs, self.baseline_window_s)
+            signals = apply_baseline_correction(
+                signals,
+                self.fs,
+                self.baseline_window_s,
+                mode=self.baseline_correction_mode,
+            )
 
         # 3) Deteccion de picos (> 150 uV)
         pico_maximo = float(np.max(np.abs(signals)))
@@ -316,6 +325,7 @@ class HierarchicalBCIPredictor:
             t_pre_stim=float(self.baseline_window_s[1]),
             t_p300_start=t_p300_start,
             t_p300_end=t_p300_end,
+            baseline_correction_mode=self.baseline_correction_mode,
         )
         erp_row = erp_df.iloc[0].to_dict()
         if self.use_p300_window_only:

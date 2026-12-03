@@ -313,7 +313,8 @@ class EEGFeatureExtractor:
         return pd.DataFrame(features)
 
     def extract_erp_features(self, signals, channel_names=None, available_channel_names=None, 
-                             t_pre_stim=0.5, t_p300_start=0.5, t_p300_end=1.2):
+                             t_pre_stim=0.5, t_p300_start=0.5, t_p300_end=1.2,
+                             baseline_correction_mode="per_channel"):
         """
         Calcula las métricas del ERP (Amplitud de Pico y Latencia) para la P300.
         Diseñado para procesar una época/ensayo completo de 2.0 segundos.
@@ -350,7 +351,12 @@ class EEGFeatureExtractor:
 
         # 2. Aplicar corrección de línea base automáticamente a la época actual
         # Usa la función global 'apply_baseline_correction' que ya tienes en tu archivo
-        signals_corrected = apply_baseline_correction(signals, self.fs, baseline_window_s=(0.0, t_pre_stim))
+        signals_corrected = apply_baseline_correction(
+            signals,
+            self.fs,
+            baseline_window_s=(0.0, t_pre_stim),
+            mode=baseline_correction_mode,
+        )
 
         # 3. Definir los índices de muestras para la ventana P300 (Respuesta Evocada)
         idx_p300_start = int(t_p300_start * self.fs)
@@ -386,17 +392,25 @@ class EEGFeatureExtractor:
 
         return pd.DataFrame([erp_features])
 
-def apply_baseline_correction(signals, fs, baseline_window_s=(0.0, 0.5)):
+def apply_baseline_correction(
+    signals,
+    fs,
+    baseline_window_s=(0.0, 0.5),
+    mode="per_channel",
+):
     """
-    Corrige la linea base de cada canal restando la media de la ventana de
-    pre-estimulo (por defecto 0.0 - 0.5s, segun el protocolo de grabacion).
+    Corrige la linea base usando una media compartida o una media por canal.
 
     signals: array (n_channels, n_samples)
     fs: frecuencia de muestreo (Hz)
     baseline_window_s: (inicio, fin) en segundos de la ventana de pre-estimulo
+    mode: "shared_mean" para todos los canales o "per_channel" individualmente
 
     Retorna: signals corregidas, misma forma (n_channels, n_samples)
     """
+    if mode not in {"shared_mean", "per_channel"}:
+        raise ValueError("mode debe ser 'shared_mean' o 'per_channel'.")
+
     start = int(baseline_window_s[0] * fs)
     end = int(baseline_window_s[1] * fs)
     end = min(end, signals.shape[1])
@@ -405,7 +419,12 @@ def apply_baseline_correction(signals, fs, baseline_window_s=(0.0, 0.5)):
         # Ventana de baseline invalida (trial demasiado corto): no se corrige
         return signals
 
-    baseline_mean = np.mean(signals[:, start:end], axis=1, keepdims=True)  # (n_channels, 1)
+    if mode == "shared_mean":
+        baseline_mean = np.mean(signals[:, start:end])
+    elif mode == "per_channel":
+        baseline_mean = np.mean(
+            signals[:, start:end], axis=1, keepdims=True
+        )
     return signals - baseline_mean
 
 

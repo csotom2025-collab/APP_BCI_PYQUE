@@ -80,6 +80,7 @@ class TrainingThread(QThread):
                 fs=args["fs"],
                 use_p300window=args["use_p300window"],
                 apply_baseline_correction=args["apply_baseline_correction"],
+                baseline_correction_mode=args["baseline_correction_mode"],
                 seed=args["seed"],
                 max_recordings_per_class=args["max_recordings_per_class"],
                 use_win_size=args["use_win_size"],
@@ -491,6 +492,24 @@ class TrainWindow(QMainWindow):
         self.apply_baseline_correction_checkbox.setChecked(
             training_config.APPLY_BASELINE_CORRECTION
         )
+        self.baseline_correction_mode_combo = QComboBox()
+        self.baseline_correction_mode_combo.addItem(
+            "Por canal/nodo (media independiente)", "per_channel"
+        )
+        self.baseline_correction_mode_combo.addItem(
+            "Todos los canales (media común)", "shared_mean"
+        )
+        selected_mode = self.baseline_correction_mode_combo.findData(
+            training_config.BASELINE_CORRECTION_MODE
+        )
+        if selected_mode >= 0:
+            self.baseline_correction_mode_combo.setCurrentIndex(selected_mode)
+        self.baseline_correction_mode_combo.setEnabled(
+            self.apply_baseline_correction_checkbox.isChecked()
+        )
+        self.apply_baseline_correction_checkbox.toggled.connect(
+            self.baseline_correction_mode_combo.setEnabled
+        )
         self.fs_spinbox = QSpinBox()
         self.fs_spinbox.setRange(1, 4096)
         self.fs_spinbox.setValue(128)
@@ -505,8 +524,8 @@ class TrainWindow(QMainWindow):
             MINIMUM_RECORDINGS_PER_CLASS
         )
         self.recordings_limit_spinbox.setToolTip(
-            "Máximo de grabaciones que se procesan por clase durante el "
-            "entrenamiento y mínimo requerido por clase al verificar."
+            "Máximo procesado y mínimo exigido por clase durante el "
+            "entrenamiento y la verificación."
         )
 
         self.use_window_size_checkbox = QCheckBox(
@@ -540,19 +559,23 @@ class TrainWindow(QMainWindow):
         signal_layout.addWidget(
             self.apply_baseline_correction_checkbox, 1, 0, 1, 2
         )
-        signal_layout.addWidget(QLabel("Frecuencia de muestreo (Hz):"), 2, 0)
-        signal_layout.addWidget(self.fs_spinbox, 2, 1)
-        signal_layout.addWidget(QLabel("Semilla (Seed):"), 3, 0)
-        signal_layout.addWidget(self.seed_spinbox, 3, 1)
         signal_layout.addWidget(
-            QLabel("Máximo/mínimo de grabaciones por clase:"), 4, 0
+            QLabel("Modo de corrección de línea base:"), 2, 0
         )
-        signal_layout.addWidget(self.recordings_limit_spinbox, 4, 1)
-        signal_layout.addWidget(self.use_window_size_checkbox, 5, 0, 1, 2)
-        signal_layout.addWidget(QLabel("Tamaño de ventana (muestras):"), 6, 0)
-        signal_layout.addWidget(self.window_size_spinbox, 6, 1)
-        signal_layout.addWidget(QLabel("Solapamiento de ventana:"), 7, 0)
-        signal_layout.addWidget(self.window_overlap_spinbox, 7, 1)
+        signal_layout.addWidget(self.baseline_correction_mode_combo, 2, 1)
+        signal_layout.addWidget(QLabel("Frecuencia de muestreo (Hz):"), 3, 0)
+        signal_layout.addWidget(self.fs_spinbox, 3, 1)
+        signal_layout.addWidget(QLabel("Semilla (Seed):"), 4, 0)
+        signal_layout.addWidget(self.seed_spinbox, 4, 1)
+        signal_layout.addWidget(
+            QLabel("Máximo/mínimo de grabaciones por clase:"), 5, 0
+        )
+        signal_layout.addWidget(self.recordings_limit_spinbox, 5, 1)
+        signal_layout.addWidget(self.use_window_size_checkbox, 6, 0, 1, 2)
+        signal_layout.addWidget(QLabel("Tamaño de ventana (muestras):"), 7, 0)
+        signal_layout.addWidget(self.window_size_spinbox, 7, 1)
+        signal_layout.addWidget(QLabel("Solapamiento de ventana:"), 8, 0)
+        signal_layout.addWidget(self.window_overlap_spinbox, 8, 1)
         left_layout.addWidget(signal_group)
 
         command_group = QGroupBox("Tipos de Comando")
@@ -713,6 +736,9 @@ class TrainWindow(QMainWindow):
             "fs": self.getSelectedFs(),
             "use_p300window": self.getUseP300Window(),
             "apply_baseline_correction": self.getApplyBaselineCorrection(),
+            "baseline_correction_mode": (
+                self.baseline_correction_mode_combo.currentData()
+            ),
             "seed": self.getSelectedSeed(),
             "max_recordings_per_class": self.recordings_limit_spinbox.value(),
             "use_win_size": self.use_window_size_checkbox.isChecked(),
@@ -930,6 +956,18 @@ class TrainWindow(QMainWindow):
         self.training_status_label.setText("Entrenamiento completado.")
 
     def _on_training_failed(self, error_message):
+        if error_message.startswith("Dataset desbalanceado:"):
+            self.training_status_label.setText(
+                "Faltan grabaciones; el dataset está desbalanceado."
+            )
+            QMessageBox.warning(
+                self,
+                "Faltan grabaciones",
+                f"{error_message}\n\nCompleta las grabaciones faltantes "
+                "antes de entrenar.",
+            )
+            return
+
         self.training_status_label.setText("El entrenamiento terminó con errores.")
         QMessageBox.critical(
             self,

@@ -1780,6 +1780,7 @@ def train_hierarchical_by_channel(
     verbose=False,
     semilla=None,
     progress_callback: Optional[Callable[[str], None]] = None,
+    baseline_correction_mode=None,
 ):
     output_dir = output_dir or config.OUTPUT_DIR
     FEATURES_CSV = os.path.join(output_dir, "features_dataset.csv")
@@ -1794,6 +1795,11 @@ def train_hierarchical_by_channel(
         else use_p300window
     )
     apply_baseline_correction = apply_baseline_correction if apply_baseline_correction is not None else config.APPLY_BASELINE_CORRECTION
+    baseline_correction_mode = (
+        config.BASELINE_CORRECTION_MODE
+        if baseline_correction_mode is None
+        else baseline_correction_mode
+    )
     use_win_size = (
         config.USE_WIN_SIZE if use_win_size is None else use_win_size
     )
@@ -1949,6 +1955,7 @@ def train_hierarchical_by_channel(
             "use_p300_window_only": use_p300window,
             "p300_window_s": config.P300_WINDOW_S,
             "apply_baseline_correction": apply_baseline_correction,
+            "baseline_correction_mode": baseline_correction_mode,
             "baseline_window_s": config.BASELINE_WINDOW_S,
             "use_win_size": use_win_size,
             "window_size": window_size,

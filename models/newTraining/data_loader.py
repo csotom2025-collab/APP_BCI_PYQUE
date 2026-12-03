@@ -35,6 +35,18 @@ COLOR_BY_COMMAND = {
     **{command: "Green" for command in GREEN_COMMANDS},
     **{command: "Blue" for command in BLUE_COMMANDS},
 }
+CONTROL_COMMANDS = set(config.LETRAS_CONTROLS)
+COMMANDS_BY_TYPE = {
+    "Letters": tuple(
+        command
+        for command in COLOR_BY_COMMAND
+        if not command.isdigit() and command not in CONTROL_COMMANDS
+    ),
+    "Numbers": tuple(
+        command for command in COLOR_BY_COMMAND if command.isdigit()
+    ),
+    "Controls": tuple(config.LETRAS_CONTROLS),
+}
 
 
 def _parse_filename(fname, usuario):
@@ -92,7 +104,8 @@ def _crop_p300_window(signals, fs):
 def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                   FS=None,channel_names=None,apply_baseline=None,use_p300_window_only=None,
                   use_win_size=None,window_size=None,window_overlap=None,
-                  max_recordings_per_class=None):
+                  max_recordings_per_class=None,
+                  baseline_correction_mode=None):
     """
     Recorre todos los usuarios/tpComando/archivos y construye un DataFrame
     con una fila por trial: columnas de caracteristicas + metadatos
@@ -108,6 +121,15 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
         if apply_baseline is None
         else apply_baseline
     )
+    baseline_correction_mode = (
+        config.BASELINE_CORRECTION_MODE
+        if baseline_correction_mode is None
+        else baseline_correction_mode
+    )
+    if baseline_correction_mode not in {"shared_mean", "per_channel"}:
+        raise ValueError(
+            "baseline_correction_mode debe ser 'shared_mean' o 'per_channel'."
+        )
     use_p300_window_only = (
         config.USE_P300_WINDOW_ONLY
         if use_p300_window_only is None
@@ -140,19 +162,10 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
             archivos = sorted(glob.glob(os.path.join(carpeta, f"{usuario}_*.csv")))
             if not archivos and verbose:
                 print(f"[AVISO] Sin archivos en: {carpeta}")
-            if max_recordings_per_class is not None:
-                archivos_por_clase = {}
-                archivos_limitados = []
-                for path in archivos:
-                    letra, _ = _parse_filename(path, usuario)
-                    if letra is None:
-                        continue
-                    cantidad = archivos_por_clase.get(letra, 0)
-                    if cantidad >= max_recordings_per_class:
-                        continue
-                    archivos_limitados.append(path)
-                    archivos_por_clase[letra] = cantidad + 1
-                archivos = archivos_limitados
+            grabaciones_procesadas = {
+                (usuario, tp, letra): 0
+                for letra in COMMANDS_BY_TYPE.get(tp, ())
+            }
             
             if tp=="Letters":
                 bef='A'
@@ -174,6 +187,14 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                             "Actualiza GREEN_COMMANDS o BLUE_COMMANDS."
                         )
                     color = COLOR_BY_COMMAND[letra] 
+                    clase_usuario = (usuario, tp, letra)
+                    grabaciones_procesadas.setdefault(clase_usuario, 0)
+                    if (
+                        max_recordings_per_class is not None
+                        and grabaciones_procesadas[clase_usuario]
+                        >= max_recordings_per_class
+                    ):
+                        continue
                     if(letra!=bef):
                         trialn=-1
                         bef=letra
@@ -189,7 +210,10 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                     # 2) Correccion de linea base (usando el pre-estimulo 0.0-0.5s)
                     if apply_baseline:
                         signals = apply_baseline_correction(
-                            signals, fs, config.BASELINE_WINDOW_S
+                            signals,
+                            fs,
+                            config.BASELINE_WINDOW_S,
+                            mode=baseline_correction_mode,
                         )
                     # 3) Deteccion y Descarte de picos (>150uV) Parpadeo
                     pico_maximo = np.max(np.abs(signals))
@@ -236,7 +260,8 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                         available_channel_names=channel_names,
                         t_pre_stim=0.5,
                         t_p300_start=t_start,
-                        t_p300_end=t_end
+                        t_p300_end=t_end,
+                        baseline_correction_mode=baseline_correction_mode,
                     )
                     erp_row = erp_df.iloc[0].to_dict()
                     
@@ -278,10 +303,33 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                         rows.append(feat_row)
                         
                     n_ok += 1
+                    grabaciones_procesadas[clase_usuario] += 1
                 except Exception as e:
                     n_fail += 1
                     if verbose:
                         print(f"[ERROR] {path}: {e}")
+
+            if max_recordings_per_class is not None:
+                grabaciones_faltantes = [
+                    (usuario_clase, tp_clase, letra,
+                     max_recordings_per_class - cantidad)
+                    for (usuario_clase, tp_clase, letra), cantidad
+                    in grabaciones_procesadas.items()
+                    if cantidad < max_recordings_per_class
+                ]
+                if grabaciones_faltantes:
+                    detalles = "\n".join(
+                        f"{usuario_clase} / {tp_clase} / {letra}: "
+                        f"faltan {faltantes} ({max_recordings_per_class - faltantes}"
+                        f"/{max_recordings_per_class})"
+                        for usuario_clase, tp_clase, letra, faltantes
+                        in grabaciones_faltantes
+                    )
+                    raise ValueError(
+                        "Dataset desbalanceado: faltan grabaciones válidas "
+                        f"para alcanzar el mínimo de "
+                        f"{max_recordings_per_class} por clase:\n{detalles}"
+                    )
 
     if verbose:
         print(f"\nTrials procesados OK: {n_ok} | fallidos: {n_fail}")

@@ -114,6 +114,7 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
     base_dir = base_dir or config.BASE_DIR
     usuarios = usuarios or config.USUARIOS
     tp_comandos = tp_comandos or config.TP_COMANDOS
+    max_recordings_per_class = max_recordings_per_class or config.MAX_RECORDINGS_PER_CLASS
     fs = FS or config.FS
     channel_names = channel_names or config.CHANNEL_NAMES
     apply_baseline = (
@@ -146,6 +147,7 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
         if window_overlap is None
         else window_overlap
     )
+
     if max_recordings_per_class is not None and max_recordings_per_class < 1:
         raise ValueError("max_recordings_per_class debe ser positivo.")
     if not 0 <= window_overlap < 1:

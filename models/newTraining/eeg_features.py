@@ -507,8 +507,6 @@ def get_feature_sets(all_cols):
         "Bajas_Frec_ERP": [c for c in valid_cols if any(k in c for k in
                            ["_delta_", "_theta_", "_alpha_", "_wA4_", "_wD4_", "_p300_"])],
 
-        "Parieto_Occipital_All": [c for c in valid_cols if c.startswith(("P7_", "P8_", "O1_", "O2_"))],
-
         "Beta_Gamma_ERP": [c for c in valid_cols if (any(b in c for b in ["_beta_", "_gamma_"])
                            and "_welch_" not in c) or "_p300_" in c],
 

@@ -15,7 +15,7 @@ BASE_DIR = "captures"
 TP_COMANDOS = ["Letters", "Numbers", "Controls"]
 
 # Usuarios a incluir en el dataset (agrega todos los que tengas grabados)
-USUARIOS = ["UserCMSM","UserMartinEpoc"]  # <-- EDITA esta lista con tus usuarios reales
+USUARIOS = ["UserCMSM"]  # <-- EDITA esta lista con tus usuarios reales
 
 # ---------------------------------------------------------------------------
 # Vocabulario de "letra" por cada tpComando (nombre usado en el archivo)
@@ -79,6 +79,8 @@ USE_WIN_SIZE = True
 
 WINDOW_SIZE=192
 
+# Numero maximo de grabaciones por clase a usar en el dataset. Si hay mas, se recortan.
+MAX_RECORDINGS_PER_CLASS=30
 
 # ---------------------------------------------------------------------------
 # Salidas

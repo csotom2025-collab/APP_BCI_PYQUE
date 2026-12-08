@@ -79,8 +79,9 @@ USE_WIN_SIZE = True
 
 WINDOW_SIZE=192
 
-# Numero maximo de grabaciones por clase a usar en el dataset. Si hay mas, se recortan.
-MAX_RECORDINGS_PER_CLASS=30
+# Limite opcional de archivos validos por clase. None usa todos; un limite
+# positivo fija un tope. Las ventanas extraidas se balancean en igual cantidad.
+MAX_RECORDINGS_PER_CLASS = 30
 
 # ---------------------------------------------------------------------------
 # Salidas

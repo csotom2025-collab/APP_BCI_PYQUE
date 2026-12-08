@@ -25,8 +25,9 @@ if not __package__:
     if project_root not in sys.path:
         sys.path.insert(0, project_root)
 
+import time
 from datetime import datetime
-from collections import Counter
+from collections import Counter, defaultdict
 from typing import Callable, Optional
 from sklearn.ensemble import RandomForestClassifier
 import os
@@ -65,6 +66,25 @@ from sklearn.neighbors import KNeighborsClassifier
 
 
 CV_N_JOBS = max(1, (os.cpu_count() or 4) - 1)
+
+# ===========================================================================================
+# PERILLAS DE VELOCIDAD (ajustables)
+# ===========================================================================================
+# Búsqueda de k_best en dos fases: los clasificadores baratos (LDA, LogReg, GNB, QDA, KNN)
+# prueban TODOS los k; los caros (MLP, SVM, RF, XGB, ensambles) solo los K_EXPENSIVE_TOPN
+# mejores k según los clasificadores "sonda". Pon FAST_K_SEARCH = False para la malla completa.
+FAST_K_SEARCH = True
+K_PROBE_CLASSIFIERS = ("LDA_Clf", "LogReg")
+K_EXPENSIVE_TOPN = 2
+# Clasificadores a omitir por completo, p. ej. ("Ensamble_MLP_SVMRBF", "SVM_Lineal").
+# Revisa 'tiempo_s' en evaluacion_jerarquica_completa.csv para decidir cuáles.
+SKIP_CLASSIFIERS = ()
+# MLP: parada temprana en vez de hasta 2000 iteraciones. (False y 2000 = comportamiento anterior)
+MLP_MAX_ITER = 300
+MLP_EARLY_STOPPING = True
+# SVC: tope de iteraciones de libsvm (-1 = sin tope, comportamiento anterior) y caché de kernel.
+SVC_MAX_ITER = 200_000
+SVC_CACHE_MB = 1000
 
 
 def report_progress(progress_callback, message):
@@ -123,27 +143,40 @@ def _resolve_pca_components(n_components, n_samples, n_features):
 # ===========================================================================================
 # PASO 1: DEFINIR CLASIFICADORES
 # ===========================================================================================
+def _build_xgb(n_classes, seed=42):
+    """XGBoost con objetivo acorde al número REAL de clases del nodo.
+
+    Antes se construía siempre con num_class=40: en los nodos binarios (color) eso
+    entrenaba 40 árboles por ronda (4000 en vez de 100).
+    """
+    params = dict(
+        n_estimators=100, max_depth=4, learning_rate=0.05,
+        random_state=seed, tree_method="hist",
+    )
+    if n_classes == 2:
+        params["objective"] = "binary:logistic"
+    else:
+        # XGBClassifier fija num_class a partir de y al hacer fit.
+        params.update(objective="multi:softprob", eval_metric="mlogloss")
+    return XGBClassifier(**params)
+
+
 def build_classifiers(n_classes, seed=42):
     """Clasificadores candidatos adaptados al espacio reducido por PCA."""
     randomState = seed
 
-    if n_classes == 2:
-        xgb_params = {"objective": "binary:logistic", "random_state": randomState}
-    else:
-        xgb_params = {
-            "objective": "multi:softprob",
-            "num_class": n_classes,
-            "random_state": randomState,
-            "eval_metric": "mlogloss"
-        }
-
     mlp = MLPClassifier(hidden_layer_sizes=(64, 32), activation="relu",
-                        alpha=1e-2, max_iter=2000, random_state=randomState)
-    svm_lin = SVC(kernel="linear", C=1.0, probability=True, random_state=randomState)
-    svm_rbf = SVC(kernel="rbf", C=1.5, gamma="scale", probability=True, random_state=randomState)
+                        alpha=1e-2, max_iter=MLP_MAX_ITER,
+                        early_stopping=MLP_EARLY_STOPPING, n_iter_no_change=10,
+                        random_state=randomState)
+    svm_lin = SVC(kernel="linear", C=1.0, probability=True, random_state=randomState,
+                  cache_size=SVC_CACHE_MB, max_iter=SVC_MAX_ITER)
+    svm_rbf = SVC(kernel="rbf", C=1.5, gamma="scale", probability=True,
+                  random_state=randomState, cache_size=SVC_CACHE_MB,
+                  max_iter=SVC_MAX_ITER)
     logreg = LogisticRegression(C=1.0, max_iter=2000, random_state=randomState)
     rff = RandomForestClassifier(n_estimators=100, max_depth=6, random_state=randomState)
-    xgc = XGBClassifier(n_estimators=100, max_depth=4, learning_rate=0.05, **xgb_params)
+    xgc = _build_xgb(n_classes, randomState)
 
     # Clasificadores ligeros y discriminantes post-PCA
     gnb = GaussianNB()
@@ -184,23 +217,70 @@ def build_classifiers(n_classes, seed=42):
 
 def classifiers_for_group(classifiers, n_classes):
     """Adapta hiperparámetros según el nivel jerárquico."""
-    adapted = {k: clone(v) for k, v in classifiers.items()}
-    
+    adapted = {
+        k: clone(v) for k, v in classifiers.items() if k not in SKIP_CLASSIFIERS
+    }
+
     if "KNN_7" in adapted:
         if n_classes <= 3:
             k_optimo = 15
         else:
             k_optimo = n_classes if n_classes % 2 != 0 else n_classes + 1
             k_optimo = max(7, k_optimo)
-            
+
         adapted["KNN_7"].set_params(n_neighbors=k_optimo, weights="distance")
-        
+
+    if "XGBC" in adapted:
+        seed = adapted["XGBC"].get_params().get("random_state", 42)
+        adapted["XGBC"] = _build_xgb(n_classes, seed)
+
     return adapted
 
 
 # ===========================================================================================
 # PASO 2: PIPELINE CON PCA OPTIMIZADO PARA ARQUITECTURA JERÁRQUICA
 # ===========================================================================================
+def _mrmr_select(X, y, k, relevance=None):
+    """Selección mRMR voraz. Si se da 'relevance' (MI por variable) no se recalcula."""
+    X = np.asarray(X, dtype=float)
+    if X.ndim != 2 or X.shape[1] < 1:
+        raise ValueError("mRMR requiere una matriz con al menos una variable.")
+    n_features = X.shape[1]
+
+    if relevance is None:
+        relevance = mutual_info_classif(X, y, random_state=42)
+    correlation = np.asarray(np.corrcoef(X, rowvar=False))
+    if correlation.ndim == 0:
+        correlation = correlation.reshape(1, 1)
+    correlation = np.nan_to_num(correlation, nan=0.0, posinf=0.0, neginf=0.0)
+    correlation = np.clip(correlation, -1.0 + 1e-12, 1.0 - 1e-12)
+    redundancy = -0.5 * np.log1p(-(correlation ** 2))
+    np.fill_diagonal(redundancy, 0.0)
+
+    n_selected = min(max(1, int(k)), n_features)
+    available = np.ones(n_features, dtype=bool)
+    selected_indices = []
+    selection_scores = []
+    redundancy = np.asfortranarray(redundancy)
+    redundancy_sum = np.zeros(n_features)
+    for _ in range(n_selected):
+        scores = relevance.copy()
+        if selected_indices:
+            scores -= redundancy_sum / len(selected_indices)
+        scores[~available] = -np.inf
+        selected = int(np.argmax(scores))
+        selected_indices.append(selected)
+        selection_scores.append(float(scores[selected]))
+        available[selected] = False
+        redundancy_sum += redundancy[:, selected]
+
+    return (
+        relevance,
+        np.asarray(selected_indices, dtype=int),
+        np.asarray(selection_scores),
+    )
+
+
 class MRMRSelector(BaseEstimator, TransformerMixin):
     """Selecciona variables con mRMR usando MI clase-variable y redundancia gaussiana."""
 
@@ -219,31 +299,9 @@ class MRMRSelector(BaseEstimator, TransformerMixin):
                 "La cantidad de nombres de variables no coincide con las columnas de X."
             )
 
-        relevance = mutual_info_classif(X, y, random_state=42)
-        correlation = np.asarray(np.corrcoef(X, rowvar=False))
-        if correlation.ndim == 0:
-            correlation = correlation.reshape(1, 1)
-        correlation = np.nan_to_num(correlation, nan=0.0, posinf=0.0, neginf=0.0)
-        correlation = np.clip(correlation, -1.0 + 1e-12, 1.0 - 1e-12)
-        redundancy = -0.5 * np.log1p(-(correlation ** 2))
-        np.fill_diagonal(redundancy, 0.0)
-
-        n_selected = min(max(1, int(self.k)), n_features)
-        available = np.ones(n_features, dtype=bool)
-        selected_indices = []
-        selection_scores = []
-        redundancy = np.asfortranarray(redundancy)
-        redundancy_sum = np.zeros(n_features)
-        for _ in range(n_selected):
-            scores = relevance.copy()
-            if selected_indices:
-                scores -= redundancy_sum / len(selected_indices)
-            scores[~available] = -np.inf
-            selected = int(np.argmax(scores))
-            selected_indices.append(selected)
-            selection_scores.append(float(scores[selected]))
-            available[selected] = False
-            redundancy_sum += redundancy[:, selected]
+        relevance, selected_indices, selection_scores = _mrmr_select(
+            X, y, self.k
+        )
 
         if self.feature_names is None:
             names = [str(index) for index in range(n_features)]
@@ -252,11 +310,11 @@ class MRMRSelector(BaseEstimator, TransformerMixin):
 
         self.n_features_in_ = n_features
         self.relevance_scores_ = relevance
-        self.selected_indices_ = np.asarray(selected_indices, dtype=int)
+        self.selected_indices_ = selected_indices
         self.selected_feature_names_ = [
             names[index] for index in self.selected_indices_
         ]
-        self.selection_scores_ = np.asarray(selection_scores)
+        self.selection_scores_ = selection_scores
         return self
 
     def transform(self, X):
@@ -351,6 +409,14 @@ _CHEAP_CLASSIFIERS = (
     KNeighborsClassifier,
 )
 
+# Costo relativo aproximado; solo se usa para ordenar tareas (las pesadas primero)
+# y así repartir mejor la carga entre núcleos.
+_CLF_COST = {
+    "Ensamble_MLP_SVMRBF": 10, "MLP": 8, "Ensamble_SVMLin_LogReg": 8,
+    "SVM_Lineal": 6, "SVM_RBF": 4, "XGBC": 4, "RF": 3,
+    "Ensamble_LDA_GNB_LogReg": 2,
+}
+
 
 def _fast_eval_clone(clf):
     """Clon del clasificador usado solo para la validación cruzada."""
@@ -362,9 +428,24 @@ def _fast_eval_clone(clf):
     return fast
 
 
+def _fill_relevance(Xs_train, y_train, known):
+    """Completa la MI de las columnas desconocidas (NaN) y reutiliza las ya calculadas."""
+    relevance = np.array(known, dtype=float)
+    missing = np.isnan(relevance)
+    if missing.any():
+        relevance[missing] = mutual_info_classif(
+            Xs_train[:, missing], y_train, random_state=42
+        )
+    return relevance
+
+
 def _fold_preprocessing(X, y, train_idx, test_idx, k_list, n_components,
-                        feature_names):
-    """Scaler → mRMR → PCA de un fold para todos los k candidatos."""
+                        known_relevance):
+    """Scaler → mRMR → PCA de un fold para todos los k candidatos.
+
+    Devuelve ({k: (z_train, z_test)}, relevancia). La relevancia (MI) se devuelve
+    para reutilizarla en los demás feature sets del mismo nodo.
+    """
     n_features = X.shape[1]
     n_train_samples = len(train_idx)
     k_finals = {k: min(max(1, int(k)), n_features) for k in k_list}
@@ -374,182 +455,371 @@ def _fold_preprocessing(X, y, train_idx, test_idx, k_list, n_components,
     Xs_train = scaler.fit_transform(X[train_idx])
     Xs_test = scaler.transform(X[test_idx])
 
-    selector = MRMRSelector(
-        k=max(k_finals.values()), feature_names=feature_names
-    ).fit(Xs_train, y_train)
-    order = selector.selected_indices_
+    relevance = _fill_relevance(Xs_train, y_train, known_relevance)
+    _, order, _ = _mrmr_select(
+        Xs_train, y_train, max(k_finals.values()), relevance=relevance
+    )
 
     out = {}
     for k, k_final in k_finals.items():
         idx = order[:k_final]
-        Xk_train = Xs_train[:, idx]
         n_comp_safe = _resolve_pca_components(
             n_components, n_train_samples, k_final
         )
         pca = PCA(n_components=n_comp_safe, random_state=42)
-        z_fit = pca.fit_transform(Xk_train)
-        out[k] = (z_fit, pca.transform(Xk_train), pca.transform(Xs_test[:, idx]))
-    return out
+        z_train = pca.fit_transform(Xs_train[:, idx])
+        out[k] = (z_train, pca.transform(Xs_test[:, idx]))
+    return out, relevance
 
 
-def _fit_predict_fold(clf, y_train, z_fit, z_train_pred, z_test):
-    """Ajusta el clasificador final de un fold y devuelve (pred test, pred train)."""
-    model = clone(clf)
-    model.fit(z_fit, y_train)
-    return model.predict(z_test), model.predict(z_train_pred)
+def _fit_predict_fold(clf, y_train, z_train, z_test, with_train_pred):
+    """Ajusta el clasificador de un fold. Devuelve (pred test, pred train, seg, error)."""
+    t0 = time.perf_counter()
+    try:
+        model = clone(clf)
+        model.fit(z_train, y_train)
+        y_pred_test = model.predict(z_test)
+        y_pred_train = model.predict(z_train) if with_train_pred else None
+        return y_pred_test, y_pred_train, time.perf_counter() - t0, None
+    except Exception as e:  # un clasificador fallido no debe tumbar todo el nodo
+        return None, None, time.perf_counter() - t0, f"{type(e).__name__}: {e}"
 
 
-def evaluate_combination(df_subset, feature_cols, group_name, clf_name, clf,
-                        n_components, k_best=None, cv_splits=5, verbose=True,
-                        cv_cache=None):
-    """Evalúa una combinación y selecciona k_best por F1 macro de CV agrupada."""
-    if cv_cache is None:
-        cv_cache = {}
-    if cv_cache.get("df") is not df_subset or cv_cache.get("cols") is not feature_cols:
-        cv_cache.clear()
-        cv_cache["df"] = df_subset
-        cv_cache["cols"] = feature_cols
+class _NodeData:
+    """Datos de un nodo de la jerarquía, preparados UNA vez y compartidos por todos
+    los feature sets y clasificadores (X, y, grupos, folds y caché de MI)."""
 
-    base = cv_cache.get("base")
-    if base is None:
-        le = LabelEncoder()
-        y = le.fit_transform(df_subset["label"].astype(str))
-        n_classes = len(le.classes_)
-
-        X = df_subset[feature_cols].to_numpy()
-        X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-
-        if X.shape[0] < 2 or n_classes < 2:
-            return None, None, None, None, None, None, None, None, None, None
+    def __init__(self, df_subset, all_cols, cv_splits=5):
+        self.all_cols = list(all_cols)
+        self.col_index = {c: i for i, c in enumerate(self.all_cols)}
+        self.le = LabelEncoder()
+        self.y = self.le.fit_transform(df_subset["label"].astype(str))
+        self.n_classes = len(self.le.classes_)
+        X = df_subset[self.all_cols].to_numpy()
+        self.X_all = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+        self.valid = self.X_all.shape[0] >= 2 and self.n_classes >= 2
+        self.folds = []
+        self.relevance = []
+        if not self.valid:
+            return
 
         groups = df_subset.groupby(["usuario", "label"]).cumcount() // 4
-
         min_groups = (
-            pd.DataFrame({"y": y, "g": groups})
+            pd.DataFrame({"y": self.y, "g": groups})
             .groupby("y")["g"]
             .nunique()
             .min()
         )
         n_splits = max(2, min(cv_splits, int(min_groups)))
-        base = {
-            "X": X, "y": y, "le": le, "n_classes": n_classes,
-            "groups": groups, "n_splits": n_splits,
-        }
-        cv_cache["base"] = base
+        sgkf = StratifiedGroupKFold(n_splits=n_splits)
+        self.folds = list(sgkf.split(self.X_all, self.y, groups=groups))
+        # MI por columna y fold, compartida entre feature sets (NaN = aún sin calcular)
+        self.relevance = [
+            np.full(self.X_all.shape[1], np.nan) for _ in self.folds
+        ]
 
-    X, y, le = base["X"], base["y"], base["le"]
-    n_classes = base["n_classes"]
 
+def evaluate_feature_set(node, cols, classifiers, n_components, set_name="",
+                         group_name="", k_fixed=None, with_train_pred=False,
+                         verbose=True):
+    """Evalúa TODOS los clasificadores de un feature set con CV agrupada.
+
+    - Preprocesa (scaler → mRMR → PCA) una sola vez por fold y k, y lo comparte.
+    - Lanza todas las tareas (clasificador × k × fold) en un único pool para
+      aprovechar todos los núcleos, con las tareas pesadas primero.
+    - Búsqueda de k en dos fases (ver FAST_K_SEARCH).
+    - Las predicciones sobre el set de entrenamiento solo se calculan si
+      with_train_pred=True (solo se necesitan para las matrices de confusión).
+    Devuelve {nombre_clf: dict(resultado con el mejor k)}.
+    """
+    if not node.valid or not classifiers:
+        return {}
+
+    y, folds, n_classes = node.y, node.folds, node.n_classes
+    n_folds = len(folds)
     try:
-        if "fold_splits" not in base:
-            sgkf = StratifiedGroupKFold(n_splits=base["n_splits"])
-            base["fold_splits"] = list(sgkf.split(X, y, groups=base["groups"]))
-
-        fold_splits = base["fold_splits"]
+        idx = np.array([node.col_index[c] for c in cols], dtype=int)
+        X = node.X_all[:, idx]
         k_candidates = (
-            [k_best]
-            if k_best is not None
+            [int(k_fixed)] if k_fixed is not None
             else get_k_best_candidates(X.shape[1])
         )
-        fold_sample_counts = [
-            f"F{i}={len(train_idx)}/{len(test_idx)}"
-            for i, (train_idx, test_idx) in enumerate(fold_splits, 1)
-        ]
-
-        pre_key = (n_components, tuple(k_candidates))
-        pre_store = cv_cache.setdefault("pre", {})
-        pre = pre_store.get(pre_key)
-        if pre is None:
-            pre = joblib.Parallel(n_jobs=min(CV_N_JOBS, len(fold_splits)))(
-                joblib.delayed(_fold_preprocessing)(
-                    X, y, train_idx, test_idx, k_candidates, n_components,
-                    feature_cols,
-                )
-                for train_idx, test_idx in fold_splits
+        pre_out = joblib.Parallel(n_jobs=min(CV_N_JOBS, n_folds))(
+            joblib.delayed(_fold_preprocessing)(
+                X, y, train_idx, test_idx, k_candidates, n_components,
+                node.relevance[fold][idx],
             )
-            pre_store[pre_key] = pre
+            for fold, (train_idx, test_idx) in enumerate(folds)
+        )
+        pre = [p[0] for p in pre_out]
+        for fold, (_, relevance) in enumerate(pre_out):
+            node.relevance[fold][idx] = relevance
+    except Exception as e:
+        print(f"  [ERROR] {group_name} × {set_name}: {type(e).__name__}: {e}")
+        return {}
 
-        fast_clf = _fast_eval_clone(clf)
-        task_keys = [
-            (candidate_k, fold)
-            for candidate_k in k_candidates
-            for fold in range(len(fold_splits))
+    names = list(classifiers)
+    fast = {name: _fast_eval_clone(classifiers[name]) for name in names}
+    raw = {}
+
+    def run(run_names, ks_by_name):
+        tasks = [
+            (name, k, fold)
+            for name in run_names
+            for k in ks_by_name[name]
+            for fold in range(n_folds)
         ]
-        args = [
-            (fast_clf, y[fold_splits[fold][0]], *pre[fold][candidate_k])
-            for candidate_k, fold in task_keys
-        ]
-        if isinstance(clf, _CHEAP_CLASSIFIERS):
-            task_results = [_fit_predict_fold(*a) for a in args]
-        else:
-            task_results = joblib.Parallel(
-                n_jobs=min(CV_N_JOBS, len(args))
-            )(joblib.delayed(_fit_predict_fold)(*a) for a in args)
-        preds = dict(zip(task_keys, task_results))
-
-        best_result = None
-        for candidate_k in k_candidates:
-            y_pred_oof = np.empty_like(y)
-            train_prediction_votes = np.zeros(
-                (len(y), n_classes), dtype=np.int32
+        tasks.sort(key=lambda t: -_CLF_COST.get(t[0], 1))
+        outs = joblib.Parallel(n_jobs=min(CV_N_JOBS, len(tasks)), batch_size=1)(
+            joblib.delayed(_fit_predict_fold)(
+                fast[name], y[folds[fold][0]], *pre[fold][k], with_train_pred
             )
-            fold_acc = []
-            fold_f1 = []
-            for fold, (train_idx, test_idx) in enumerate(fold_splits):
-                y_pred_test, y_pred_train = preds[(candidate_k, fold)]
-                y_pred_oof[test_idx] = y_pred_test
-                np.add.at(
-                    train_prediction_votes,
-                    (train_idx, y_pred_train),
-                    1,
-                )
-                fold_acc.append(accuracy_score(y[test_idx], y_pred_test))
-                fold_f1.append(f1_score(y[test_idx], y_pred_test, average="macro"))
+            for name, k, fold in tasks
+        )
+        raw.update(zip(tasks, outs))
 
-            acc = np.asarray(fold_acc)
-            f1 = np.asarray(fold_f1)
-            y_pred_train = train_prediction_votes.argmax(axis=1)
-            kappa = cohen_kappa_score(y, y_pred_oof)
-            candidate_result = (
-                float(acc.mean()),
-                float(acc.std()),
-                float(f1.mean()),
-                float(f1.std()),
-                y_pred_oof,
-                le,
-                y,
-                y_pred_train,
-                candidate_k,
-                float(kappa),
+    def metrics_for(name, k):
+        """Métricas OOF de (clasificador, k); None si algún fold falló."""
+        y_pred_oof = np.empty_like(y)
+        votes = (
+            np.zeros((len(y), n_classes), dtype=np.int32)
+            if with_train_pred else None
+        )
+        accs, f1s, seconds = [], [], 0.0
+        for fold, (train_idx, test_idx) in enumerate(folds):
+            y_te, y_tr, sec, err = raw[(name, k, fold)]
+            seconds += sec
+            if err is not None:
+                return {"error": err, "seconds": seconds}
+            y_pred_oof[test_idx] = y_te
+            if with_train_pred:
+                np.add.at(votes, (train_idx, y_tr), 1)
+            accs.append(accuracy_score(y[test_idx], y_te))
+            f1s.append(f1_score(y[test_idx], y_te, average="macro"))
+        accs, f1s = np.asarray(accs), np.asarray(f1s)
+        return {
+            "acc_mean": float(accs.mean()), "acc_std": float(accs.std()),
+            "f1_mean": float(f1s.mean()), "f1_std": float(f1s.std()),
+            "y_pred": y_pred_oof,
+            "y_train_pred": votes.argmax(axis=1) if with_train_pred else None,
+            "kappa": float(cohen_kappa_score(y, y_pred_oof)),
+            "k_best": k, "seconds": seconds,
+        }
+
+    cheap = [n for n in names if isinstance(classifiers[n], _CHEAP_CLASSIFIERS)]
+    expensive = [n for n in names if n not in cheap]
+    ks_used = {name: list(k_candidates) for name in names}
+
+    probes = [n for n in K_PROBE_CLASSIFIERS if n in cheap]
+    adaptive = (
+        FAST_K_SEARCH and k_fixed is None and probes and expensive
+        and len(k_candidates) > K_EXPENSIVE_TOPN
+    )
+    if adaptive:
+        run(cheap, ks_used)
+        probe_scores = {k: [] for k in k_candidates}
+        for name in probes:
+            for k in k_candidates:
+                m = metrics_for(name, k)
+                if "error" not in m:
+                    probe_scores[k].append(m["f1_mean"])
+        if all(probe_scores[k] for k in k_candidates):
+            ranked = sorted(
+                k_candidates,
+                key=lambda k: (-float(np.mean(probe_scores[k])), k),
             )
-            if best_result is None or candidate_result[2] > best_result[2]:
-                best_result = candidate_result
+            top_ks = sorted(ranked[:K_EXPENSIVE_TOPN])
+            for name in expensive:
+                ks_used[name] = top_ks
+        run(expensive, ks_used)
+    else:
+        run(names, ks_used)
+
+    results = {}
+    for name in names:
+        best = None
+        for k in sorted(ks_used[name]):
+            m = metrics_for(name, k)
+            if "error" in m:
+                print(f"  [ERROR] {group_name} × {name}: {m['error']}")
+                best = None
+                break
+            if best is None or m["f1_mean"] > best["f1_mean"]:
+                best = m
+        if best is None:
+            continue
+        best["seconds"] = sum(
+            raw[(name, k, fold)][2]
+            for k in ks_used[name] for fold in range(n_folds)
+        )
+        best["ks_evaluados"] = sorted(ks_used[name])
+        results[name] = best
 
         if verbose:
-            print(f"  {group_name:12s} × {clf_name:22s} | "
-                  f"muestras train/test por fold (train/test): "
-                  f"{', '.join(fold_sample_counts)} | "
-                  f"k_best={best_result[8]} | "
-                  f"acc={best_result[0]:.3f}±{best_result[1]:.3f} | "
-                  f"f1={best_result[2]:.3f}±{best_result[3]:.3f} | "
-                  f"kappa={best_result[9]:.3f}")
+            fold_counts = ", ".join(
+                f"F{i}={len(tr)}/{len(te)}" for i, (tr, te) in enumerate(folds, 1)
+            )
+            print(f"  {group_name:12s} × {name:22s} | "
+                  f"muestras train/test por fold (train/test): {fold_counts} | "
+                  f"k_best={best['k_best']} | "
+                  f"acc={best['acc_mean']:.3f}±{best['acc_std']:.3f} | "
+                  f"f1={best['f1_mean']:.3f}±{best['f1_std']:.3f} | "
+                  f"kappa={best['kappa']:.3f} | t={best['seconds']:.1f}s")
+    return results
 
-        return best_result
-    except Exception as e:
-        print(f"  [ERROR] {group_name} × {clf_name}: {type(e).__name__}: {e}")
-        return None, None, None, None, None, None, None, None, None, None
+
+def evaluate_combination(df_subset, feature_cols, group_name, clf_name, clf,
+                         n_components, k_best=None, cv_splits=5, verbose=True,
+                         cv_cache=None):
+    """Compatibilidad con la API anterior (una combinación → tupla de 10 valores).
+
+    El flujo interno ya no la usa: se usa evaluate_feature_set, que evalúa todos los
+    clasificadores de un feature set de una vez.
+    """
+    none_result = (None,) * 10
+    if cv_cache is None:
+        cv_cache = {}
+    node = cv_cache.get("node")
+    if node is None or cv_cache.get("df_id") != id(df_subset):
+        node = _NodeData(df_subset, feature_cols, cv_splits=cv_splits)
+        cv_cache["node"] = node
+        cv_cache["df_id"] = id(df_subset)
+    res = evaluate_feature_set(
+        node, list(feature_cols), {clf_name: clf}, n_components,
+        group_name=group_name, k_fixed=k_best, with_train_pred=True,
+        verbose=verbose,
+    ).get(clf_name)
+    if res is None:
+        return none_result
+    return (
+        res["acc_mean"], res["acc_std"], res["f1_mean"], res["f1_std"],
+        res["y_pred"], node.le, node.y, res["y_train_pred"],
+        res["k_best"], res["kappa"],
+    )
 
 
 # ===========================================================================================
-# PASO 4: EVALUACIÓN EXHAUSTIVA (todos los clasificadores × feature_sets × grupos)
+# PASO 4: EVALUACIÓN EXHAUSTIVA (todos los clasificadores × feature_sets × nodos)
 # ===========================================================================================
+def _evaluate_node(df_node, all_cols, feature_sets, classifiers, n_components,
+                   node_label, progress_callback, progress_prefix, verbose,
+                   timings):
+    """Evalúa todos los feature sets × clasificadores de un nodo.
+
+    Devuelve (node, registros) con registros = [(set, cols, clf_name, clf, resultado)]
+    en el mismo orden que el bucle anterior (feature set externo, clasificador interno).
+    """
+    node = _NodeData(df_node, all_cols)
+    records = []
+    n_sets = len(feature_sets)
+    for i, (set_name, cols) in enumerate(feature_sets.items(), 1):
+        if verbose:
+            print(f"\n{set_name} ({len(cols)} features):")
+        report_progress(
+            progress_callback,
+            f"Evaluando {progress_prefix}: {set_name} ({i}/{n_sets})...",
+        )
+        t0 = time.perf_counter()
+        res = evaluate_feature_set(
+            node, cols, classifiers, n_components,
+            set_name=set_name, group_name=node_label, verbose=verbose,
+        )
+        for clf_name, clf in classifiers.items():
+            r = res.get(clf_name)
+            if r is None:
+                continue
+            timings[clf_name] += r["seconds"]
+            records.append((set_name, cols, clf_name, clf, r))
+        print(f"  [{node_label}] {set_name} ({i}/{n_sets}) listo en "
+              f"{time.perf_counter() - t0:.0f}s ({datetime.now():%H:%M:%S})")
+    return node, records
+
+
+def _result_row(nivel, grupo, n_classes, set_name, cols, clf_name, r, color=None):
+    row = {"nivel": nivel}
+    if color is not None:
+        row["color"] = color
+    row.update({
+        "grupo": grupo,
+        "n_clases": n_classes,
+        "feature_set": set_name,
+        "n_features": len(cols),
+        "k_best": r["k_best"],
+        "mrmr_ratio": r["k_best"] / len(cols),
+        "cohen_kappa": r["kappa"],
+        "clasificador": clf_name,
+        "accuracy_mean": r["acc_mean"],
+        "accuracy_std": r["acc_std"],
+        "f1_macro_mean": r["f1_mean"],
+        "f1_macro_std": r["f1_std"],
+        "tiempo_s": round(r["seconds"], 2),
+    })
+    return row
+
+
+def _select_best(node, records, n_components):
+    """Elige el mejor registro por F1 y recalcula SOLO para él las predicciones de train."""
+    best = None
+    for rec in records:
+        if best is None or rec[4]["f1_mean"] > best[4]["f1_mean"]:
+            best = rec
+    if best is None:
+        return None
+    set_name, cols, clf_name, clf, r = best
+    full = evaluate_feature_set(
+        node, cols, {clf_name: clf}, n_components, set_name=set_name,
+        group_name="ganador", k_fixed=r["k_best"], with_train_pred=True,
+        verbose=False,
+    ).get(clf_name)
+    return {
+        "feature_set": set_name,
+        "cols": cols,
+        "clasificador": clf_name,
+        "clf": clf,
+        "n_components": n_components,
+        "k_best": r["k_best"],
+        "cohen_kappa": r["kappa"],
+        "f1_macro": r["f1_mean"],
+        "accuracy_mean": r["acc_mean"],
+        "accuracy_std": r["acc_std"],
+        "label_encoder": node.le,
+        "y_true": node.y,
+        "y_pred": r["y_pred"],
+        "y_train_pred": full["y_train_pred"] if full else None,
+    }
+
+
 def evaluate_all_hierarchical(
-    df, verbose=True, seed=42, progress_callback=None):
-    """Evalúa todas las combinaciones usando reducción PCA en cada nivel."""
-    
+    df, verbose=True, seed=42, progress_callback=None,
+    already_log_transformed=True):
+    """Evalúa todas las combinaciones usando reducción PCA en cada nivel.
+
+    already_log_transformed=True: el df ya trae la transformación log de potencias
+    (así lo entrega train_optimized_hierarchical_PCA). Antes se aplicaba OTRA vez en
+    cada nodo, por lo que la CV se evaluaba sobre datos distintos a los del modelo final.
+    """
     classifiers = build_classifiers(40, seed=seed)
     results = []
     best_per_group = {}
+    timings = defaultdict(float)
+    t_start = time.perf_counter()
+
+    validate_color_labels(df)
+    df_color = df
+    feature_cols_all = [c for c in df.columns if c not in
+                        ["usuario", "tpComando", "letra", "trial", "label", "color"]]
+    feature_sets = get_feature_sets(feature_cols_all)
+
+    def prepare(d):
+        d = d.copy()
+        if not already_log_transformed:
+            d[feature_cols_all] = log_transform_power_columns(
+                d[feature_cols_all], feature_cols_all
+            )
+        return d
+
+    # En PCA conservamos 95% de la varianza explicada
+    n_pca = 0.95
 
     # ============ COLOR (Green/Blue - 2 clases) ============
     if verbose:
@@ -557,126 +827,35 @@ def evaluate_all_hierarchical(
         print("EVALUANDO: COLOR (Green/Blue - 2 clases) CON PCA")
         print("="*100)
 
-    validate_color_labels(df)
-    df_color = df
-    feature_cols_all = [c for c in df.columns if c not in
-                        ["usuario", "tpComando", "letra", "trial", "label", "color"]]
-    df_for_color = _prepare_color_training_data(df_color)
+    df_for_color = prepare(_prepare_color_training_data(df_color))
     color_classifiers = classifiers_for_group(classifiers, 2)
-    df_for_color[feature_cols_all] = log_transform_power_columns(
-        df_for_color[feature_cols_all], feature_cols_all
+    node, records = _evaluate_node(
+        df_for_color, feature_cols_all, feature_sets, color_classifiers, n_pca,
+        "color", progress_callback, "color", verbose, timings,
     )
-    feature_sets = get_feature_sets(feature_cols_all)
-
-    # En PCA podemos conservar 95% de la varianza explicada (o un número fijo de componentes)
-    n_pca_color = 0.95
-
-    best_f1_color = -1
-    for set_name, cols in feature_sets.items():
-        if verbose:
-            print(f"\n{set_name} ({len(cols)} features):")
-        cv_cache = {}
-        for clf_name, clf in color_classifiers.items():
-            report_progress(
-                progress_callback,
-                f"Evaluando color: {set_name} / {clf_name}...",
-            )
-            (
-                acc_m, acc_s, f1_m, f1_s, y_pred, le, y_true,
-                y_train_pred, selected_k_best, selected_kappa,
-            ) = evaluate_combination(
-                df_for_color, cols, "color", clf_name, clf,
-                n_components=n_pca_color, cv_splits=5, verbose=verbose,
-                cv_cache=cv_cache,
-            )
-            if acc_m is not None:
-                results.append({
-                    "nivel": "color",
-                    "grupo": "Green/Blue",
-                    "n_clases": 2,
-                    "feature_set": set_name,
-                    "n_features": len(cols),
-                    "k_best": selected_k_best,
-                    "mrmr_ratio": selected_k_best / len(cols),
-                    "cohen_kappa": selected_kappa,
-                    "clasificador": clf_name,
-                    "accuracy_mean": acc_m,
-                    "accuracy_std": acc_s,
-                    "f1_macro_mean": f1_m,
-                    "f1_macro_std": f1_s,
-                })
-                if f1_m > best_f1_color:
-                    best_f1_color = f1_m
-                    best_per_group["color"] = {
-                        "feature_set": set_name,
-                        "cols": cols,
-                        "clasificador": clf_name,
-                        "clf": clf,
-                        "n_components": n_pca_color,
-                        "k_best": selected_k_best,
-                        "cohen_kappa": selected_kappa,
-                        "f1_macro": f1_m,
-                        "accuracy_mean": acc_m,
-                        "accuracy_std": acc_s,
-                        "label_encoder": le,
-                        "y_true": y_true,
-                        "y_pred": y_pred,
-                        "y_train_pred": y_train_pred,
-                    }
-
-    if "color" not in best_per_group:
+    for set_name, cols, clf_name, _, r in records:
+        results.append(_result_row("color", "Green/Blue", 2, set_name, cols,
+                                   clf_name, r))
+    best = _select_best(node, records, n_pca)
+    if best is None:
         raise RuntimeError(
             "No se pudo evaluar el nivel de color; verifica que existan muestras "
             "suficientes para Green y Blue."
         )
+    best_per_group["color"] = best
 
     for group in ("Letters", "Numbers", "Controls"):
-        df_group_color = _prepare_color_training_data(df_color, group=group)
-        df_group_color[feature_cols_all] = log_transform_power_columns(
-            df_group_color[feature_cols_all], feature_cols_all
+        df_group_color = prepare(_prepare_color_training_data(df_color, group=group))
+        node, records = _evaluate_node(
+            df_group_color, feature_cols_all, feature_sets, color_classifiers,
+            n_pca, f"color-{group}", progress_callback, f"color en {group}",
+            verbose, timings,
         )
-        for set_name, cols in feature_sets.items():
-            cv_cache = {}
-            for clf_name, clf in color_classifiers.items():
-                report_progress(
-                    progress_callback,
-                    f"Evaluando color en {group}: {set_name} / {clf_name}...",
-                )
-                (
-                    acc_m, acc_s, f1_m, f1_s, _, _, _, _,
-                    selected_k_best, selected_kappa,
-                ) = evaluate_combination(
-                    df_group_color,
-                    cols,
-                    f"color-{group}",
-                    clf_name,
-                    clf,
-                    n_components=n_pca_color,
-                    cv_splits=5,
-                    verbose=verbose,
-                    cv_cache=cv_cache,
-                )
-                if acc_m is None:
-                    continue
-                results.append({
-                    "nivel": "color_por_grupo",
-                    "grupo": group,
-                    "n_clases": 2,
-                    "feature_set": set_name,
-                    "n_features": len(cols),
-                    "k_best": selected_k_best,
-                    "mrmr_ratio": selected_k_best / len(cols),
-                    "cohen_kappa": selected_kappa,
-                    "clasificador": clf_name,
-                    "accuracy_mean": acc_m,
-                    "accuracy_std": acc_s,
-                    "f1_macro_mean": f1_m,
-                    "f1_macro_std": f1_s,
-                })
+        for set_name, cols, clf_name, _, r in records:
+            results.append(_result_row("color_por_grupo", group, 2, set_name,
+                                       cols, clf_name, r))
 
     # Cada color tiene un clasificador de super-grupo y modelos finos propios.
-    n_pca_super = 0.95
-
     for color in ("Green", "Blue"):
         df_color_group = df_color[df_color["color"] == color].reset_index(drop=True)
         if df_color_group.empty:
@@ -687,69 +866,24 @@ def evaluate_all_hierarchical(
             print(f"EVALUANDO SUPER-GRUPO SOLO PARA {color}")
             print("="*100)
 
-        df_super = df_color_group.copy()
+        df_super = prepare(df_color_group)
         df_super["label"] = df_super["tpComando"]
         super_classifiers = classifiers_for_group(
             classifiers, df_super["label"].nunique()
         )
-        df_super[feature_cols_all] = log_transform_power_columns(
-            df_super[feature_cols_all], feature_cols_all
+        node, records = _evaluate_node(
+            df_super, feature_cols_all, feature_sets, super_classifiers, n_pca,
+            f"super-{color}", progress_callback, f"supergrupo {color}",
+            verbose, timings,
         )
-        feature_sets = get_feature_sets(feature_cols_all)
-        best_key = f"super_clase_{color}"
-        best_f1 = -1
-
-        for set_name, cols in feature_sets.items():
-            cv_cache = {}
-            for clf_name, clf in super_classifiers.items():
-                report_progress(
-                    progress_callback,
-                    f"Evaluando supergrupo {color}: {set_name} / {clf_name}...",
-                )
-                (
-                    acc_m, acc_s, f1_m, f1_s, y_pred, le, y_true,
-                    y_train_pred, selected_k_best, selected_kappa,
-                ) = evaluate_combination(
-                    df_super, cols, f"super-{color}", clf_name, clf,
-                    n_components=n_pca_super, cv_splits=5, verbose=verbose,
-                    cv_cache=cv_cache,
-                )
-                if acc_m is None:
-                    continue
-                results.append({
-                    "nivel": "super_clase_por_color",
-                    "color": color,
-                    "grupo": "Letters/Numbers/Controls",
-                    "n_clases": len(le.classes_),
-                    "feature_set": set_name,
-                    "n_features": len(cols),
-                    "k_best": selected_k_best,
-                    "mrmr_ratio": selected_k_best / len(cols),
-                    "cohen_kappa": selected_kappa,
-                    "clasificador": clf_name,
-                    "accuracy_mean": acc_m,
-                    "accuracy_std": acc_s,
-                    "f1_macro_mean": f1_m,
-                    "f1_macro_std": f1_s,
-                })
-                if f1_m > best_f1:
-                    best_f1 = f1_m
-                    best_per_group[best_key] = {
-                        "feature_set": set_name,
-                        "cols": cols,
-                        "clasificador": clf_name,
-                        "clf": clf,
-                        "n_components": n_pca_super,
-                        "k_best": selected_k_best,
-                        "cohen_kappa": selected_kappa,
-                        "f1_macro": f1_m,
-                        "accuracy_mean": acc_m,
-                        "accuracy_std": acc_s,
-                        "label_encoder": le,
-                        "y_true": y_true,
-                        "y_pred": y_pred,
-                        "y_train_pred": y_train_pred,
-                    }
+        for set_name, cols, clf_name, _, r in records:
+            results.append(_result_row(
+                "super_clase_por_color", "Letters/Numbers/Controls",
+                node.n_classes, set_name, cols, clf_name, r, color=color,
+            ))
+        best = _select_best(node, records, n_pca)
+        if best is not None:
+            best_per_group[f"super_clase_{color}"] = best
 
         # ============ COMANDO FINO DENTRO DE COLOR + SUPER-GRUPO ============
         for grupo in ("Letters", "Numbers", "Controls"):
@@ -783,94 +917,90 @@ def evaluate_all_hierarchical(
                 print(f"EVALUANDO COMANDOS FINOS: {color}/{grupo}")
                 print("="*100)
 
-            df_fine[feature_cols_all] = log_transform_power_columns(
-                df_fine[feature_cols_all], feature_cols_all
-            )
-            feature_sets = get_feature_sets(feature_cols_all)
-            n_components = 0.95
+            df_fine = prepare(df_fine)
             fine_classifiers = classifiers_for_group(classifiers, len(fine_classes))
-            best_f1 = -1
-
-            for set_name, cols in feature_sets.items():
-                cv_cache = {}
-                for clf_name, clf in fine_classifiers.items():
-                    report_progress(
-                        progress_callback,
-                        f"Evaluando {color}/{grupo}: {set_name} / {clf_name}...",
-                    )
-                    (
-                        acc_m, acc_s, f1_m, f1_s, y_pred, le, y_true,
-                        y_train_pred, selected_k_best, selected_kappa,
-                    ) = evaluate_combination(
-                        df_fine, cols, f"{color}-{grupo}", clf_name, clf,
-                        n_components=n_components,
-                        cv_splits=5, verbose=verbose,
-                        cv_cache=cv_cache,
-                    )
-                    if acc_m is None:
-                        continue
-                    results.append({
-                        "nivel": "comando_fino_por_color_grupo",
-                        "color": color,
-                        "grupo": grupo,
-                        "n_clases": len(le.classes_),
-                        "feature_set": set_name,
-                        "n_features": len(cols),
-                        "k_best": selected_k_best,
-                        "mrmr_ratio": selected_k_best / len(cols),
-                        "cohen_kappa": selected_kappa,
-                        "clasificador": clf_name,
-                        "accuracy_mean": acc_m,
-                        "accuracy_std": acc_s,
-                        "f1_macro_mean": f1_m,
-                        "f1_macro_std": f1_s,
-                    })
-                    if f1_m > best_f1:
-                        best_f1 = f1_m
-                        best_per_group[fine_key] = {
-                            "feature_set": set_name,
-                            "cols": cols,
-                            "clasificador": clf_name,
-                            "clf": clf,
-                            "n_components": n_components,
-                            "k_best": selected_k_best,
-                            "cohen_kappa": selected_kappa,
-                            "f1_macro": f1_m,
-                            "accuracy_mean": acc_m,
-                            "accuracy_std": acc_s,
-                            "label_encoder": le,
-                            "y_true": y_true,
-                            "y_pred": y_pred,
-                            "y_train_pred": y_train_pred,
-                        }
-
-            if fine_key not in best_per_group:
+            node, records = _evaluate_node(
+                df_fine, feature_cols_all, feature_sets, fine_classifiers, n_pca,
+                f"{color}-{grupo}", progress_callback, f"{color}/{grupo}",
+                verbose, timings,
+            )
+            for set_name, cols, clf_name, _, r in records:
+                results.append(_result_row(
+                    "comando_fino_por_color_grupo", grupo, node.n_classes,
+                    set_name, cols, clf_name, r, color=color,
+                ))
+            best = _select_best(node, records, n_pca)
+            if best is None:
                 raise RuntimeError(
                     f"No se pudo evaluar el modelo fino para {color}/{grupo}; "
                     "verifica que cada comando tenga suficientes muestras."
                 )
+            best_per_group[fine_key] = best
 
     if not results:
         raise RuntimeError(
             "Ninguna combinación produjo resultados válidos. "
             "Revisa los errores impresos arriba para ver qué falló en cada combinación."
         )
+
+    print("\n" + "-"*60)
+    print(f"Tiempo total de evaluación: {(time.perf_counter() - t_start)/60:.1f} min")
+    print("Tiempo de CPU acumulado por clasificador (mayor → menor):")
+    for name, secs in sorted(timings.items(), key=lambda kv: -kv[1]):
+        print(f"   {name:26s} {secs/60:8.1f} min")
+    print("-"*60)
+
     results_df = pd.DataFrame(results).sort_values("f1_macro_mean", ascending=False)
     return results_df, best_per_group
+
+
+def fit_pipeline_cached(fit_cache, node_key, set_name, X, y, clf_name, clf,
+                        n_components, k_best, cols):
+    """Equivale a build_pipeline_hierarchical(...).fit(X, y), pero reutiliza
+    scaler → mRMR → PCA entre clasificadores con el mismo (nodo, feature set, k) y
+    reutiliza el clasificador ya ajustado si el mismo modelo se pide dos veces."""
+    k_final = min(max(1, int(k_best)), X.shape[1])
+    pre_key = (node_key, set_name, k_final, n_components)
+    entry = fit_cache.get(pre_key)
+    if entry is None:
+        scaler = StandardScaler()
+        Xs = scaler.fit_transform(X)
+        mrmr = MRMRSelector(k=k_final, feature_names=cols)
+        Xm = mrmr.fit_transform(Xs, y)
+        pca = PCA(
+            n_components=_resolve_pca_components(n_components, X.shape[0], k_final),
+            random_state=42,
+        )
+        z = pca.fit_transform(Xm)
+        entry = {"scaler": scaler, "mrmr": mrmr, "pca": pca, "z": z, "models": {}}
+        fit_cache[pre_key] = entry
+    model = entry["models"].get(clf_name)
+    if model is None:
+        model = clone(clf)
+        model.fit(entry["z"], y)
+        entry["models"][clf_name] = model
+    return Pipeline([
+        ("scaler", entry["scaler"]),
+        ("mrmr", entry["mrmr"]),
+        ("pca", entry["pca"]),
+        ("clf", model),
+    ])
 
 
 # ===========================================================================================
 # PASO 5: ENTRENAR MODELOS GANADORES Y TOP 5 POR GRUPO
 # ===========================================================================================
-def train_final_models(df, best_per_group, progress_callback=None):
+def train_final_models(df, best_per_group, progress_callback=None, fit_cache=None):
     """Entrena los modelos de color y los modelos super/fino separados por color."""
+    if fit_cache is None:
+        fit_cache = {}
 
     validate_color_labels(df)
     df_color = df
     df_color_stage = df_color.copy()
     df_color_stage["label"] = df_color_stage["color"]
 
-    def fit_bundle(df_subset, model_info, model_name):
+    def fit_bundle(df_subset, model_info, model_name, node_key):
         if "fixed_label" in model_info:
             return {
                 "fixed_label": model_info["fixed_label"],
@@ -885,15 +1015,11 @@ def train_final_models(df, best_per_group, progress_callback=None):
         X = df_subset[model_info["cols"]].to_numpy()
         X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
         report_progress(progress_callback, f"Ajustando modelo final: {model_name}...")
-        pipeline = build_pipeline_hierarchical(
-            model_info["clf"],
-            model_info["n_components"],
-            X.shape[1],
-            k_best=model_info["k_best"],
-            feature_names=model_info["cols"],
-            n_samples=X.shape[0],
+        pipeline = fit_pipeline_cached(
+            fit_cache, node_key, model_info["feature_set"], X, y,
+            model_info["clasificador"], model_info["clf"],
+            model_info["n_components"], model_info["k_best"], model_info["cols"],
         )
-        pipeline.fit(X, y)
         selected_features = list(
             pipeline.named_steps["mrmr"].selected_feature_names_
         )
@@ -920,7 +1046,7 @@ def train_final_models(df, best_per_group, progress_callback=None):
     print("="*100)
     final_bundles = {
         "color": fit_bundle(
-            df_color_stage, best_per_group["color"], "color"
+            df_color_stage, best_per_group["color"], "color", "color"
         ),
         "por_color": {},
     }
@@ -934,7 +1060,7 @@ def train_final_models(df, best_per_group, progress_callback=None):
         hierarchy = {
             "super_clase": fit_bundle(
                 df_super, best_per_group[f"super_clase_{color}"],
-                f"supergrupo {color}",
+                f"supergrupo {color}", f"super_clase_{color}",
             ),
             "por_grupo": {},
         }
@@ -945,7 +1071,7 @@ def train_final_models(df, best_per_group, progress_callback=None):
             ].reset_index(drop=True)
             fine_bundle = fit_bundle(
                 df_fine, best_per_group[f"{color}_{grupo}"],
-                f"{color}/{grupo}",
+                f"{color}/{grupo}", f"{color}_{grupo}",
             )
             hierarchy["por_grupo"][grupo] = fine_bundle
             if "fixed_label" in fine_bundle:
@@ -1006,6 +1132,7 @@ def write_mrmr_report(usuario, final_bundles, report_path):
             f"({len(input_features)} variables)",
             f"  Variables mRMR: {len(selected_features)} "
             f"({ratio:.1%} de entrada)",
+            f"  Componentes PCA: {int(model['pca_components'])}",
             f"  Métricas CV: F1 macro={model['f1_macro_cv']:.4f}, "
             f"accuracy={model['accuracy_mean']:.4f}, "
             f"kappa={model['cohen_kappa']:.4f}",
@@ -1051,16 +1178,33 @@ def write_mrmr_report(usuario, final_bundles, report_path):
         report_file.write("\n".join(lines) + "\n")
 
 
+def _top_group_spec(nivel, color, grupo):
+    """(group_key, columna de etiqueta) del nodo al que pertenece un modelo top."""
+    if nivel == "color":
+        return "color", "label"
+    if nivel == "color_por_grupo":
+        return f"color_{grupo}", "label"
+    if nivel == "super_clase_por_color":
+        return f"super_clase_{color}", "tpComando"
+    return f"{color}_{grupo}", "label"
+
+
 def train_top_models_by_category(
-    df, results_df, seed=42, progress_callback=None
+    df, results_df, seed=42, progress_callback=None, fit_cache=None
 ):
-    """Entrena los candidatos solicitados para cada ranking y categoría."""
+    """Entrena los candidatos solicitados para cada ranking y categoría.
+
+    Optimizaciones: cada nodo se prepara una sola vez; scaler/mRMR/PCA se comparten
+    entre modelos (y con train_final_models vía fit_cache); y la validación de los
+    candidatos (para las matrices de confusión) se agrupa por (nodo, feature set, k),
+    de modo que el preprocesamiento de CV se hace una vez por grupo.
+    """
+    if fit_cache is None:
+        fit_cache = {}
     meta_cols = ["usuario", "tpComando", "letra", "trial", "label", "color"]
     feature_cols = [col for col in df.columns if col not in meta_cols]
     classifiers = build_classifiers(40, seed=seed)
-    prepared_groups = {}
-    trained_models = {}
-    evaluated_models = {}
+    feature_sets = get_feature_sets(feature_cols)
 
     ranked_results = results_df.sort_values(
         "f1_macro_mean", ascending=False, kind="stable"
@@ -1118,8 +1262,10 @@ def train_top_models_by_category(
     category_specs.update(
         {key: (value, 5) for key, value in cascade_specs.items()}
     )
-    top_models = {}
 
+    # ---- Pasada 1: decidir qué modelos hacen falta (sin entrenar nada todavía) ----
+    plan = {}
+    needed_eval = {}  # (group_key, feature_set, k) -> [clasificadores]
     for category, (category_results, top_n) in category_specs.items():
         if category.startswith("_cascada_fino_"):
             _, _, _, color, group = category.split("_")
@@ -1127,7 +1273,7 @@ def train_top_models_by_category(
                 (df["color"] == color) & (df["tpComando"] == group), "label"
             ].astype(str).unique()
             if len(labels) == 1:
-                top_models[category] = [
+                plan[category] = ("fixed", [
                     {
                         "rank": rank,
                         "categoria": category,
@@ -1140,82 +1286,129 @@ def train_top_models_by_category(
                         "f1_macro_cv": None,
                     }
                     for rank in range(1, top_n + 1)
-                ]
+                ])
                 continue
         if len(category_results) < top_n:
             raise RuntimeError(
                 f"No hay suficientes modelos evaluados para '{category}': "
                 f"se requieren {top_n} y solo hay {len(category_results)}."
             )
-
-        top_models[category] = []
+        entries = []
         for rank, (_, row) in enumerate(category_results.head(top_n).iterrows(), 1):
+            color = row.get("color")
+            if pd.isna(color):
+                color = None
+            group_key, label_column = _top_group_spec(
+                row["nivel"], color, row["grupo"]
+            )
+            k = int(row["k_best"])
+            entries.append({
+                "rank": rank, "row": row, "color": color,
+                "group_key": group_key, "label_column": label_column, "k": k,
+            })
+            names = needed_eval.setdefault((group_key, row["feature_set"], k), [])
+            if row["clasificador"] not in names:
+                names.append(row["clasificador"])
+        plan[category] = ("models", entries)
+
+    # ---- Nodos (una sola preparación por nodo) ----
+    nodes = {}
+
+    def get_node(entry):
+        group_key = entry["group_key"]
+        if group_key not in nodes:
+            row = entry["row"]
+            nivel, color, grupo = row["nivel"], entry["color"], row["grupo"]
+            if nivel == "color":
+                group_df = _prepare_color_training_data(df)
+            elif nivel == "color_por_grupo":
+                group_df = _prepare_color_training_data(df, group=grupo)
+            elif nivel == "super_clase_por_color":
+                group_df = df[df["color"] == color].copy()
+                group_df["label"] = group_df["tpComando"]
+            else:
+                group_df = df[
+                    (df["color"] == color) & (df["tpComando"] == grupo)
+                ]
+            node = _NodeData(group_df, feature_cols)
+            nodes[group_key] = {
+                "node": node,
+                "classifiers": classifiers_for_group(classifiers, node.n_classes),
+            }
+        return nodes[group_key]
+
+    first_entry = {}
+    for kind, items in plan.values():
+        if kind == "models":
+            for entry in items:
+                first_entry.setdefault(
+                    (entry["group_key"], entry["row"]["feature_set"], entry["k"]),
+                    entry,
+                )
+
+    # ---- Validación de candidatos (CV con predicciones de train) agrupada ----
+    evaluated_models = {}
+    n_eval = len(needed_eval)
+    for i, ((group_key, set_name, k), clf_names) in enumerate(
+        needed_eval.items(), 1
+    ):
+        report_progress(
+            progress_callback,
+            f"Validando candidatos top ({i}/{n_eval}): {group_key} / {set_name}...",
+        )
+        holder = get_node(first_entry[(group_key, set_name, k)])
+        node = holder["node"]
+        res = evaluate_feature_set(
+            node, feature_sets[set_name],
+            {name: holder["classifiers"][name] for name in clf_names},
+            0.95, set_name=set_name, group_name=group_key,
+            k_fixed=k, with_train_pred=True, verbose=False,
+        )
+        for name in clf_names:
+            r = res.get(name)
+            if r is None:
+                raise RuntimeError(
+                    "No se pudo generar la matriz de confusión para "
+                    f"{group_key} / {set_name} / {name}."
+                )
+            evaluated_models[(group_key, set_name, name)] = {
+                "y_pred": r["y_pred"],
+                "label_encoder_cv": node.le,
+                "y_true": node.y,
+                "y_train_pred": r["y_train_pred"],
+                "k_best": r["k_best"],
+                "cohen_kappa": r["kappa"],
+            }
+
+    # ---- Pasada 2: ajustar los modelos finales (con caché) y armar el resultado ----
+    trained_models = {}
+    top_models = {}
+    for category, (kind, items) in plan.items():
+        if kind == "fixed":
+            top_models[category] = items
+            continue
+        top_n = len(items)
+        top_models[category] = []
+        for entry in items:
+            rank, row, color = entry["rank"], entry["row"], entry["color"]
+            nivel, grupo = row["nivel"], row["grupo"]
+            group_key = entry["group_key"]
             report_progress(
                 progress_callback,
                 f"Entrenando candidatos top: {category}, modelo {rank}/{top_n}...",
             )
-            nivel = row["nivel"]
-            color = row.get("color")
-            if pd.isna(color):
-                color = None
-            grupo = row["grupo"]
-
-            if nivel == "color":
-                group_key = "color"
-                group_df = _prepare_color_training_data(df)
-                label_column = "label"
-                n_components = 0.95
-            elif nivel == "color_por_grupo":
-                group_key = f"color_{grupo}"
-                group_df = _prepare_color_training_data(df, group=grupo)
-                label_column = "label"
-                n_components = 0.95
-            elif nivel == "super_clase_por_color":
-                group_key = f"super_clase_{color}"
-                group_df = df[df["color"] == color]
-                label_column = "tpComando"
-                n_components = 0.95
-            else:
-                group_key = f"{color}_{grupo}"
-                group_df = df[
-                    (df["color"] == color) & (df["tpComando"] == grupo)
-                ]
-                label_column = "label"
-                n_components = 0.95
-
-            model_key = (
-                group_key,
-                row["feature_set"],
-                row["clasificador"],
-            )
+            model_key = (group_key, row["feature_set"], row["clasificador"])
             if model_key not in trained_models:
-                if group_key not in prepared_groups:
-                    label_encoder = LabelEncoder()
-                    y = label_encoder.fit_transform(
-                        group_df[label_column].astype(str)
-                    )
-                    feature_sets = get_feature_sets(feature_cols)
-                    prepared_groups[group_key] = (
-                        group_df, label_encoder, y, feature_sets
-                    )
-
-                group_df, label_encoder, y, feature_sets = prepared_groups[group_key]
+                holder = get_node(entry)
+                node = holder["node"]
                 cols = feature_sets[row["feature_set"]]
-                X = group_df[cols].to_numpy()
-                X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-
-                group_classifiers = classifiers_for_group(
-                    classifiers, len(label_encoder.classes_)
+                idx = [node.col_index[c] for c in cols]
+                pipeline = fit_pipeline_cached(
+                    fit_cache, group_key, row["feature_set"],
+                    node.X_all[:, idx], node.y, row["clasificador"],
+                    holder["classifiers"][row["clasificador"]],
+                    0.95, entry["k"], cols,
                 )
-                pipeline = build_pipeline_hierarchical(
-                    group_classifiers[row["clasificador"]],
-                    n_components,
-                    X.shape[1],
-                    k_best=int(row["k_best"]),
-                    feature_names=cols,
-                    n_samples=X.shape[0],
-                )
-                pipeline.fit(X, y)
                 selected_features = list(
                     pipeline.named_steps["mrmr"].selected_feature_names_
                 )
@@ -1224,56 +1417,17 @@ def train_top_models_by_category(
                     "color": color,
                     "grupo": grupo,
                     "pipeline": pipeline,
-                    "label_encoder": label_encoder,
+                    "label_encoder": node.le,
                     "feature_columns": cols,
                     "selected_feature_columns": selected_features,
                     "feature_set": row["feature_set"],
                     "clasificador": row["clasificador"],
-                    "k_best": int(row["k_best"]),
+                    "k_best": entry["k"],
                     "mrmr_ratio": len(selected_features) / len(cols),
                     "pca_components": int(pipeline.named_steps["pca"].n_components_),
                     "cohen_kappa": float(row["cohen_kappa"]),
                     "f1_macro_cv": float(row["f1_macro_mean"]),
                     "accuracy_mean": float(row["accuracy_mean"]),
-                }
-
-            if model_key not in evaluated_models:
-                eval_df = group_df.copy()
-                eval_df["label"] = eval_df[
-                    "label" if nivel in ("color", "color_por_grupo")
-                    else "tpComando" if nivel == "super_clase_por_color"
-                    else "label"
-                ]
-                eval_df[feature_cols] = log_transform_power_columns(
-                    eval_df[feature_cols], feature_cols
-                )
-                report_progress(
-                    progress_callback,
-                    f"Validando candidato top: {category}, modelo {rank}/{top_n}...",
-                )
-                cv_result = evaluate_combination(
-                    eval_df,
-                    cols,
-                    f"{nivel}-{color or 'todos'}-{grupo}",
-                    row["clasificador"],
-                    group_classifiers[row["clasificador"]],
-                    n_components,
-                    k_best=int(row["k_best"]),
-                    cv_splits=5,
-                    verbose=False,
-                )
-                if cv_result[4] is None:
-                    raise RuntimeError(
-                        "No se pudo generar la matriz de confusión para "
-                        f"{category} #{rank} ({nivel}/{color}/{grupo})."
-                    )
-                evaluated_models[model_key] = {
-                    "y_pred": cv_result[4],
-                    "label_encoder_cv": cv_result[5],
-                    "y_true": cv_result[6],
-                    "y_train_pred": cv_result[7],
-                    "k_best": cv_result[8],
-                    "cohen_kappa": cv_result[9],
                 }
 
             top_models[category].append({
@@ -1486,12 +1640,6 @@ def save_confusion_matrices_per_user(usuario, best_per_group, figures_dir):
             f"f1_macro={f1_score(info['y_true'], info['y_pred'], average='macro'):.3f}, "
             f"kappa={cohen_kappa_score(info['y_true'], info['y_pred']):.3f}"
         )
-        train_metrics = (
-            f"acc={accuracy_score(info['y_true'], info['y_train_pred']):.3f}, "
-            "f1_macro="
-            f"{f1_score(info['y_true'], info['y_train_pred'], average='macro'):.3f}, "
-            f"kappa={cohen_kappa_score(info['y_true'], info['y_train_pred']):.3f}"
-        )
         plot_confusion_matrix(
             info["y_true"],
             info["y_pred"],
@@ -1499,13 +1647,20 @@ def save_confusion_matrices_per_user(usuario, best_per_group, figures_dir):
             f"{usuario} | {nivel} | TEST OOF\n{test_metrics}",
             test_path,
         )
-        plot_confusion_matrix(
-            info["y_true"],
-            info["y_train_pred"],
-            labels,
-            f"{usuario} | {nivel} | TRAIN CV\n{train_metrics}",
-            train_path,
-        )
+        if info.get("y_train_pred") is not None:
+            train_metrics = (
+                f"acc={accuracy_score(info['y_true'], info['y_train_pred']):.3f}, "
+                "f1_macro="
+                f"{f1_score(info['y_true'], info['y_train_pred'], average='macro'):.3f}, "
+                f"kappa={cohen_kappa_score(info['y_true'], info['y_train_pred']):.3f}"
+            )
+            plot_confusion_matrix(
+                info["y_true"],
+                info["y_train_pred"],
+                labels,
+                f"{usuario} | {nivel} | TRAIN CV\n{train_metrics}",
+                train_path,
+            )
         print(
             f"   ✓ Matrices guardadas: train={train_path}, test={test_path}"
         )
@@ -1644,8 +1799,10 @@ def train_optimized_hierarchical_PCA(
             progress_callback,
             f"Ajustando modelos finales para {usuario}...",
         )
+        fit_cache = {}  # scaler/mRMR/PCA/clasificadores ya ajustados, compartidos
         final_bundles = train_final_models(
-            df_usuario, best_per_group, progress_callback=progress_callback
+            df_usuario, best_per_group, progress_callback=progress_callback,
+            fit_cache=fit_cache,
         )
         mrmr_report_path = os.path.join(usuario_dir, "reporte_mrmr.txt")
         write_mrmr_report(usuario, final_bundles, mrmr_report_path)
@@ -1656,6 +1813,7 @@ def train_optimized_hierarchical_PCA(
             results_df,
             seed=semilla,
             progress_callback=progress_callback,
+            fit_cache=fit_cache,
         )
         
         usuario_models_dir = os.path.join(MODELS_DIR, usuario)
@@ -1756,4 +1914,17 @@ def train_optimized_hierarchical_PCA(
 
 
 if __name__ == "__main__":
-    train_optimized_hierarchical_PCA()
+    train_optimized_hierarchical_PCA(  
+        output_dir=config.OUTPUT_DIR,
+            channels=config.CHANNEL_NAMES,
+            fs=config.FS,
+            use_p300window=config.USE_P300_WINDOW_ONLY,
+            apply_baseline_correction=config.APPLY_BASELINE_CORRECTION,
+            use_win_size=config.USE_WIN_SIZE,
+            window_size=config.WINDOW_SIZE,
+            window_overlap=config.WINDOW_OVERLAP,
+            max_recordings_per_class=config.MAX_RECORDINGS_PER_CLASS,
+            verbose=False,
+            semilla=config.RANDOM_STATE,
+            baseline_correction_mode=config.BASELINE_CORRECTION_MODE,
+    )

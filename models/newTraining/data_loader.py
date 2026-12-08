@@ -2,8 +2,8 @@
 """
 Recorre la estructura:
     {BASE_DIR}/{usuario}/{tpComando}/{usuario}_{letra}_{trial}.csv
-extrae caracteristicas por trial con EEGFeatureExtractor y arma un
-DataFrame final con una fila por trial (label = letra/simbolo/numero).
+extrae caracteristicas por ventana con EEGFeatureExtractor y arma un
+DataFrame final con una fila por muestra (label = letra/simbolo/numero).
 """
 
 from sklearn import feature_selection
@@ -115,13 +115,16 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                   baseline_correction_mode=None):
     """
     Recorre todos los usuarios/tpComando/archivos y construye un DataFrame
-    con una fila por trial: columnas de caracteristicas + metadatos
+    con una fila por ventana extraida: columnas de caracteristicas + metadatos
     (usuario, tpComando, letra, trial, label).
+    El limite cuenta archivos fuente validos por clase. Despues de extraer las
+    ventanas, balancea la cantidad de muestras de cada clase al maximo comun.
     """
     base_dir = base_dir or config.BASE_DIR
     usuarios = usuarios or config.USUARIOS
     tp_comandos = tp_comandos or config.TP_COMANDOS
-    max_recordings_per_class = max_recordings_per_class or config.MAX_RECORDINGS_PER_CLASS
+    if max_recordings_per_class is None:
+        max_recordings_per_class = config.MAX_RECORDINGS_PER_CLASS
     fs = FS or config.FS
     channel_names = channel_names or config.CHANNEL_NAMES
     apply_baseline = (
@@ -162,6 +165,7 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
 
     extractor = EEGFeatureExtractor(fs=fs)
     rows = []
+    sample_indices = {}
     n_ok, n_fail = 0, 0
     print("Cargando datos de:", base_dir)
     
@@ -176,18 +180,11 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                 for letra in COMMANDS_BY_TYPE.get(tp, ())
             }
             
-            if tp=="Letters":
-                bef='A'
-            if tp=="Numbers":
-                bef='1'
-            if tp=="Controls":
-                bef='↩'
-            trialn=-1
             for path in archivos:
                 letra, trial = _parse_filename(path, usuario)
                 if letra is None:
                     if verbose:
-                        print(f"[AVISO] No se pudo parsear el nombre: {path}")
+                        print(f"[AVISO] No se pudo parsear el nombre: {ascii(path)}")
                     continue
                 else:
                     if letra not in COLOR_BY_COMMAND:
@@ -204,9 +201,6 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                         >= max_recordings_per_class
                     ):
                         continue
-                    if(letra!=bef):
-                        trialn=-1
-                        bef=letra
                 try:
                     signals = _load_signal_csv(path, channel_names)
 
@@ -227,7 +221,10 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                     # 3) Deteccion y Descarte de picos (>150uV) Parpadeo
                     pico_maximo = np.max(np.abs(signals))
                     if pico_maximo > 150.0:
-                        print(f"Bloque descartado por Pico: {pico_maximo:.2f} uV en archivo: {path}")
+                        print(
+                            f"Bloque descartado por Pico: {pico_maximo:.2f} uV "
+                            f"en archivo: {ascii(path)}"
+                        )
                         n_fail += 1
                         continue
                     
@@ -281,77 +278,102 @@ def build_dataset(base_dir=None, usuarios=None, tp_comandos=None, verbose=True,
                                 # Compensamos sumando los 500ms del pre-estímulo original
                                 erp_row[k] = erp_row[k] + 500.0
 
-                    # C) Inyección en tus filas (Mapeo idéntico al que ya tienes)
-                    if(feat_df.shape[0] > 1):
-                        for index, row in feat_df.iterrows():
-                            trialn += 1
-                            feat_row = row.to_dict()
-                            
-                            # Fusionamos las métricas del ERP dentro de cada ventana/fila
-                            feat_row.update(erp_row)
-                            
-                            feat_row["usuario"] = usuario
-                            feat_row["tpComando"] = tp
-                            feat_row["letra"] = letra
-                            feat_row["trial"] = trialn
-                            feat_row["label"] = letra  
-                            feat_row["color"] = color
-                            rows.append(feat_row)
+                    if feat_df.shape[0] > 1:
+                        feature_rows = (
+                            row.to_dict() for _, row in feat_df.iterrows()
+                        )
                     else:
-                        feat_row = feat_df.mean(axis=0, numeric_only=True).to_dict()
-                        
-                        # Fusionamos las métricas del ERP en la fila única promediada
+                        feature_rows = iter(
+                            [feat_df.mean(axis=0, numeric_only=True).to_dict()]
+                        )
+
+                    class_key = (usuario, tp, letra)
+                    sample_index = sample_indices.get(class_key, 0)
+                    for feat_row in feature_rows:
                         feat_row.update(erp_row)
-                        
                         feat_row["usuario"] = usuario
                         feat_row["tpComando"] = tp
                         feat_row["letra"] = letra
-                        feat_row["trial"] = trial
-                        feat_row["label"] = letra  
+                        feat_row["trial"] = sample_index
+                        feat_row["label"] = letra
                         feat_row["color"] = color
                         rows.append(feat_row)
+                        sample_index += 1
+                    sample_indices[class_key] = sample_index
                         
                     n_ok += 1
                     grabaciones_procesadas[clase_usuario] += 1
                 except Exception as e:
                     n_fail += 1
                     if verbose:
-                        print(f"[ERROR] {path}: {e}")
-
-            if max_recordings_per_class is not None:
-                grabaciones_faltantes = [
-                    (usuario_clase, tp_clase, letra,
-                     max_recordings_per_class - cantidad)
-                    for (usuario_clase, tp_clase, letra), cantidad
-                    in grabaciones_procesadas.items()
-                    if cantidad < max_recordings_per_class
-                ]
-                if grabaciones_faltantes:
-                    detalles = "\n".join(
-                        f"{usuario_clase} / {tp_clase} / {letra}: "
-                        f"faltan {faltantes} ({max_recordings_per_class - faltantes}"
-                        f"/{max_recordings_per_class})"
-                        for usuario_clase, tp_clase, letra, faltantes
-                        in grabaciones_faltantes
-                    )
-                    raise ValueError(
-                        "Dataset desbalanceado: faltan grabaciones válidas "
-                        f"para alcanzar el mínimo de "
-                        f"{max_recordings_per_class} por clase:\n{detalles}"
-                    )
+                        print(f"[ERROR] {ascii(path)}: {ascii(str(e))}")
 
     if verbose:
-        print(f"\nTrials procesados OK: {n_ok} | fallidos: {n_fail}")
+        print(f"\nArchivos procesados OK: {n_ok} | fallidos: {n_fail}")
 
     if not rows:
         raise RuntimeError(
-            "No se extrajo ningun trial. Revisa config.BASE_DIR, config.USUARIOS "
+            "No se extrajo ninguna muestra. Revisa config.BASE_DIR, config.USUARIOS "
             "y la estructura de carpetas."
         )
 
     df = pd.DataFrame(rows)
     meta_cols = ["usuario", "tpComando", "letra", "trial", "label", "color"]
     feature_cols = [c for c in df.columns if c not in meta_cols]
+    balanced_indices = []
+    for usuario in usuarios:
+        class_counts = {}
+        for tp in tp_comandos:
+            for command in COMMANDS_BY_TYPE.get(tp, ()):
+                class_mask = (
+                    (df["usuario"] == usuario)
+                    & (df["tpComando"] == tp)
+                    & (df["label"] == command)
+                )
+                class_counts[(tp, command)] = (
+                    class_mask,
+                    int(class_mask.sum()),
+                )
+
+        missing = [
+            (tp, command)
+            for (tp, command), (_, count) in class_counts.items()
+            if count == 0
+        ]
+        if missing:
+            details = "\n".join(
+                f"{tp} / {command}: {count} muestras válidas"
+                for (tp, command), (_, count) in class_counts.items()
+            )
+            raise ValueError(
+                f"No se puede balancear {usuario}: faltan muestras "
+                f"válidas para {missing}.\n{details}"
+            )
+
+        if not class_counts:
+            continue
+        available_counts = [
+            count for _, count in class_counts.values()
+        ]
+        target_count = min(available_counts)
+        if verbose:
+            limit_text = (
+                f", tope de archivos solicitado: {max_recordings_per_class}"
+                if max_recordings_per_class is not None
+                else ""
+            )
+            print(
+                f"[BALANCE] {usuario}: {target_count} muestras "
+                f"por comando en todos los tipos "
+                f"(disponibles: {min(available_counts)}-"
+                f"{max(available_counts)}{limit_text})."
+            )
+        for class_mask, _ in class_counts.values():
+            class_indices = df.index[class_mask]
+            balanced_indices.extend(class_indices[:target_count])
+
+    df = df.loc[sorted(balanced_indices)]
+
     df = df[meta_cols + feature_cols]
     return df
 
@@ -406,4 +428,4 @@ if __name__ == "__main__":
     dataset.to_csv(config.FEATURES_CSV, index=False)
     print(f"\nDataset guardado en: {config.FEATURES_CSV}")
     print(f"Shape: {dataset.shape}")
-    print(f"Clases (labels) encontradas: {sorted(dataset['label'].unique())}")
+    print(f"Clases (labels) encontradas: {ascii(sorted(dataset['label'].unique()))}")

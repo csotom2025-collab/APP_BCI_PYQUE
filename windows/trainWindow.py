@@ -164,7 +164,10 @@ class DatasetPreparationThread(QThread):
         super().__init__(parent)
         self.user = user
         self.project_root = Path(project_root)
-        self.minimum_recordings = minimum_recordings
+        self.minimum_recordings = (
+            min(minimum_recordings or MINIMUM_RECORDINGS_PER_CLASS,
+                MINIMUM_RECORDINGS_PER_CLASS)
+        )
         self.captures_dir = self.project_root / "captures"
         self.quality_dir = (
             self.project_root / "utils" / "chequeo_calidad"
@@ -519,13 +522,12 @@ class TrainWindow(QMainWindow):
         self.seed_spinbox.setValue(42)
 
         self.recordings_limit_spinbox = QSpinBox()
-        self.recordings_limit_spinbox.setRange(1, 100000)
-        self.recordings_limit_spinbox.setValue(
-            MINIMUM_RECORDINGS_PER_CLASS
-        )
+        self.recordings_limit_spinbox.setRange(0, 100000)
+        self.recordings_limit_spinbox.setValue(0)
         self.recordings_limit_spinbox.setToolTip(
-            "Máximo procesado y mínimo exigido por clase durante el "
-            "entrenamiento y la verificación."
+            "0 usa todas las grabaciones válidas y balancea automáticamente. "
+            "Un valor positivo es un tope; si no está disponible en alguna "
+            "clase, todas se balancean al máximo común disponible."
         )
 
         self.use_window_size_checkbox = QCheckBox(
@@ -568,7 +570,7 @@ class TrainWindow(QMainWindow):
         signal_layout.addWidget(QLabel("Semilla (Seed):"), 4, 0)
         signal_layout.addWidget(self.seed_spinbox, 4, 1)
         signal_layout.addWidget(
-            QLabel("Máximo/mínimo de grabaciones por clase:"), 5, 0
+            QLabel("Límite de grabaciones por clase (0 = automático):"), 5, 0
         )
         signal_layout.addWidget(self.recordings_limit_spinbox, 5, 1)
         signal_layout.addWidget(self.use_window_size_checkbox, 6, 0, 1, 2)
@@ -740,7 +742,9 @@ class TrainWindow(QMainWindow):
                 self.baseline_correction_mode_combo.currentData()
             ),
             "seed": self.getSelectedSeed(),
-            "max_recordings_per_class": self.recordings_limit_spinbox.value(),
+            "max_recordings_per_class": (
+                self.recordings_limit_spinbox.value() or None
+            ),
             "use_win_size": self.use_window_size_checkbox.isChecked(),
             "window_size": self.window_size_spinbox.value(),
             "window_overlap": self.window_overlap_spinbox.value(),

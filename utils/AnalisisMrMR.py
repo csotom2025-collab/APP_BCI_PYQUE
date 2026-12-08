@@ -199,4 +199,4 @@ def analizar_reporte_mrmr_ponderado(ruta_archivo):
         print(f"  - {nombre_set:<22}: MI Suma = {datos['mi']:>8.4f} ({pct:>5.1f}%) | Apariciones = {datos['count']:>4} | Nodos = {len(datos['nodos'])}/{nodos_activos} | MI Media = {media:.4f}")
     print("\n")
 if __name__ == "__main__":
-    analizar_reporte_mrmr_ponderado(r"C:/Users/usuario/Desktop/APP_BCI_PYQUE/trainingOutputs/UserCMSM/reporte_mrmr.txt")
+    analizar_reporte_mrmr_ponderado(r"/APP_BCI_PYQUE/trainingOutputs/UserCMSM/reporte_mrmr.txt")

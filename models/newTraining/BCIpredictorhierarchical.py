@@ -14,8 +14,15 @@ Uso programatico:
     comando, detalle = predictor.predict_from_signals(signals)  # signals: (n_channels, n_samples)
 """
 
-import os
 import sys
+from pathlib import Path
+
+if not __package__:
+    project_root = str(Path(__file__).resolve().parents[2])
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
+import os
 import joblib
 import numpy as np
 import pandas as pd

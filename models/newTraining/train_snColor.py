@@ -18,6 +18,14 @@ Protocolo asumido:
 - fs=128 Hz
 """
 
+import sys
+from pathlib import Path
+
+if not __package__:
+    project_root = str(Path(__file__).resolve().parents[2])
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
 from datetime import datetime
 from collections import Counter
 from typing import Callable, Optional

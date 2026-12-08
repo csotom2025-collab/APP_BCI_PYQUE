@@ -12,6 +12,14 @@ Estrategia: dividir en 5 segmentos, extraer features de cada uno, promediar ante
 de clasificar (es lo que mejora la SNR en P300 y lo que más sube accuracy).
 """
 
+import sys
+from pathlib import Path
+
+if not __package__:
+    project_root = str(Path(__file__).resolve().parents[2])
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
 import numpy as np
 import pandas as pd
 from models.newTraining.eeg_features import EEGFeatureExtractor

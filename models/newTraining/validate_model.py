@@ -13,7 +13,14 @@ compara contra el comando real, y muestra si fue correcto o no.
 """
 
 import sys
-from hierarchical_infer import HierarchicalBCIPredictor
+from pathlib import Path
+
+if not __package__:
+    project_root = str(Path(__file__).resolve().parents[2])
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
+
+from models.newTraining.BCIpredictorhierarchical import HierarchicalBCIPredictor
 
 
 def validate_single(usuario, csv_path, comando_real, use_flash_seg=True):

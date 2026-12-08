@@ -57,7 +57,7 @@ P300_WINDOW_S = (0.5, 2.0)
 BASELINE_WINDOW_S = (0.0, 0.5)
 
 # Si True, corrige cada trial usando la media de la ventana de pre-estimulo.
-# BASELINE_CORRECTION_MODE elige una media compartida o una media por canal.
+# BASELINE_CORRECTION_MODE elige una media compartida o una media por canal. shared_mean ,per_channel
 APPLY_BASELINE_CORRECTION = True
 BASELINE_CORRECTION_MODE = "per_channel"
 

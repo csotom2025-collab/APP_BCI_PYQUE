@@ -11,8 +11,15 @@ from sklearn import feature_selection
 from pandas.core import window
 import os
 import glob
+import sys
+from pathlib import Path
 import numpy as np
 import pandas as pd
+
+if not __package__:
+    project_root = str(Path(__file__).resolve().parents[2])
+    if project_root not in sys.path:
+        sys.path.insert(0, project_root)
 
 import models.newTraining.config as config
 from models.newTraining.eeg_features import (

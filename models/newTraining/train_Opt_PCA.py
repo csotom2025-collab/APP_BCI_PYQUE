@@ -1773,26 +1773,6 @@ def train_optimized_hierarchical_PCA(
         usuario_figures_dir = os.path.join(FIGURES_DIR, usuario)
         save_confusion_matrices_per_user(usuario, best_per_group, usuario_figures_dir)
         
-        print(f"\n   GANADOR POR CADA GRUPO ({usuario}):")
-        print("   " + "-" * 140)
-        print(
-            f"   {'grupo':20s} | {'feature_set':24s} | {'clf':22s} | "
-            f"{'n_features':10s} | {'k_best':7s} | {'Acc':7s} | "
-            f"{'f1_cv':7s} | {'Kappa':7s}"
-        )
-        print("   " + "-" * 140)
-        for grupo, info in best_per_group.items():
-            if info.get("fixed_label") is not None:
-                print(f"   {grupo:20s} | salida fija={ascii(info['fixed_label'])}")
-                continue
-            print(
-                f"   {grupo:20s} | {info['feature_set']:24s} | "
-                f"{info['clasificador']:22s} | {len(info['cols']):10d} | "
-                f"{info['k_best']:7d} | "
-                f"{info['accuracy_mean']:.3f} | {info['f1_macro']:.3f} | "
-                f"{info['cohen_kappa']:.3f}"
-            )
-        
         # Paso 5: Entrenar modelos finales para este usuario
         print(f"\n3) Entrenando modelos finales por color para {usuario}...")
         report_progress(
@@ -1804,6 +1784,40 @@ def train_optimized_hierarchical_PCA(
             df_usuario, best_per_group, progress_callback=progress_callback,
             fit_cache=fit_cache,
         )
+
+        pca_components_by_group = {
+            "color": final_bundles["color"]["pca_components"],
+        }
+        for color, hierarchy in final_bundles["por_color"].items():
+            pca_components_by_group[f"super_clase_{color}"] = (
+                hierarchy["super_clase"].get("pca_components")
+            )
+            for group, model in hierarchy["por_grupo"].items():
+                pca_components_by_group[f"{color}_{group}"] = model.get(
+                    "pca_components"
+                )
+
+        print(f"\n   GANADOR POR CADA GRUPO ({usuario}):")
+        print("   " + "-" * 150)
+        print(
+            f"   {'grupo':20s} | {'feature_set':24s} | {'clf':22s} | "
+            f"{'n_features':10s} | {'k_best':7s} | {'n_PCA':5s} | "
+            f"{'Acc':7s} | {'f1_cv':7s} | {'Kappa':7s}"
+        )
+        print("   " + "-" * 150)
+        for grupo, info in best_per_group.items():
+            if info.get("fixed_label") is not None:
+                print(f"   {grupo:20s} | salida fija={ascii(info['fixed_label'])}")
+                continue
+            print(
+                f"   {grupo:20s} | {info['feature_set']:24s} | "
+                f"{info['clasificador']:22s} | {len(info['cols']):10d} | "
+                f"{info['k_best']:7d} | "
+                f"{pca_components_by_group[grupo]:5d} | "
+                f"{info['accuracy_mean']:.3f} | {info['f1_macro']:.3f} | "
+                f"{info['cohen_kappa']:.3f}"
+            )
+
         mrmr_report_path = os.path.join(usuario_dir, "reporte_mrmr.txt")
         write_mrmr_report(usuario, final_bundles, mrmr_report_path)
         print(f"   ✓ Reporte de variables mRMR guardado en: {mrmr_report_path}")

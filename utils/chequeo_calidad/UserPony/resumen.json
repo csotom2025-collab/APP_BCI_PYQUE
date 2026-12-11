@@ -1,22 +1,25 @@
 {
-  "version": "2.1.0",
-  "fecha_utc": "2026-10-20T22:03:52.669860+00:00",
+  "version": "2.3.0",
+  "fecha_utc": "2026-12-10T17:44:07.665514+00:00",
   "captures": "C:\\Users\\usuario\\Desktop\\APP_BCI_PYQUE\\captures",
   "salida": "C:\\Users\\usuario\\Desktop\\APP_BCI_PYQUE\\utils\\chequeo_calidad\\UserPony",
   "usuario": "UserPony",
-  "archivos": 1202,
-  "A": 1115,
-  "B": 1,
-  "C": 86,
+  "archivos": 1410,
+  "A": 1234,
+  "B": 20,
+  "C": 156,
   "codigos_C": {
-    "REFERENCIA_INESTABLE": 12,
-    "ANOMALIA_EXTENSA": 28,
-    "REFERENCIA_CONTAMINADA": 14,
-    "ESTRUCTURA": 37
+    "REFERENCIA_INESTABLE": 53,
+    "ANOMALIA_EXTENSA": 41,
+    "REFERENCIA_CONTAMINADA": 22,
+    "ESTRUCTURA": 46,
+    "CANAL_INVALIDO": 4,
+    "NO_UTILIZABLES_EXCESO": 1,
+    "REFERENCIA_INSUFICIENTE": 7
   },
-  "segmentos_corregidos": 1,
-  "muestras_modificadas": 78,
+  "segmentos_corregidos": 37,
+  "muestras_modificadas": 5769,
   "archivos_con_amplificacion": 0,
-  "archivos_con_canales_no_utilizables": 218,
-  "rescatados_A_B_con_canales_no_utilizables": 208
+  "archivos_con_canales_no_utilizables": 281,
+  "rescatados_A_B_con_canales_no_utilizables": 217
 }

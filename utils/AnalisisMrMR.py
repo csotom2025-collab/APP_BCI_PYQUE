@@ -1,5 +1,6 @@
 import re
 from collections import defaultdict
+import sys
 
 def analizar_reporte_mrmr_ponderado(ruta_archivo):
     with open(ruta_archivo, 'r', encoding='utf-8') as f:
@@ -199,4 +200,6 @@ def analizar_reporte_mrmr_ponderado(ruta_archivo):
         print(f"  - {nombre_set:<22}: MI Suma = {datos['mi']:>8.4f} ({pct:>5.1f}%) | Apariciones = {datos['count']:>4} | Nodos = {len(datos['nodos'])}/{nodos_activos} | MI Media = {media:.4f}")
     print("\n")
 if __name__ == "__main__":
-    analizar_reporte_mrmr_ponderado(r"/APP_BCI_PYQUE/trainingOutputs/UserCMSM/reporte_mrmr.txt")
+    #ruta_archivo = C:\Users\usuario\Desktop\APP_BCI_PYQUE\trainingOutputs\UserCMSM\reporte_mrmr.txt
+    rutaSys = sys.path[0].replace("\\", "/").replace("/utils", "")
+    analizar_reporte_mrmr_ponderado(rutaSys+r"/trainingOutputs/UserCMSM/reporte_mrmr.txt")  

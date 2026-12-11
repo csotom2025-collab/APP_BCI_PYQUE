@@ -33,6 +33,74 @@ class EEGFeatureExtractor:
         """Sanitiza un nombre de canal para usarlo como prefijo de columna."""
         return re.sub(r"[^0-9a-zA-Z]+", "_", str(name)).strip("_")
 
+    @staticmethod
+    def extract_wavelet_stats(arr: np.ndarray, total_energy: float) -> dict:
+        """Calcula estadísticas consistentes para un vector de coeficientes wavelet."""
+        if arr is None or len(arr) == 0:
+            return {
+                'energy': 0.0, 'rel': 0.0, 'std': 0.0, 'mean': 0.0, 'var': 0.0,
+                'rms': 0.0, 'skewness': 0.0, 'kurtosis': 0.0, 'num_coeffs': 0,
+                'total_energy': total_energy, 'mean_abs': 0.0, 'max': 0.0,
+                'min': 0.0, 'median': 0.0, 'iqr': 0.0,
+                'entropy': 0.0, 'zero_crossings': 0.0
+            }
+
+        energy = float(np.sum(arr ** 2))
+        sk = float(stats.skew(arr))
+        kt = float(stats.kurtosis(arr))
+        max_val = float(np.max(arr))
+        min_val = float(np.min(arr))
+
+        return {
+            'energy': energy,
+            'rel': energy / total_energy,
+            'std': float(np.std(arr)),
+            'mean': float(np.mean(arr)),
+            'var': float(np.var(arr)),
+            'rms': float(np.sqrt(np.mean(arr ** 2))),
+            'skewness': 0.0 if np.isnan(sk) else sk,
+            'kurtosis': 0.0 if np.isnan(kt) else kt,
+            'num_coeffs': len(arr),
+            'total_energy': total_energy,
+            'mean_abs': float(np.mean(np.abs(arr))),
+            'max': max_val,
+            'min': min_val,
+            'median': float(np.median(arr)),
+            'iqr': float(np.percentile(arr, 75) - np.percentile(arr, 25)),
+            'entropy': float(stats.entropy(np.abs(arr) + 1e-12)),
+            'zero_crossings': float(((arr[:-1] * arr[1:]) < 0).sum()) if len(arr) > 1 else 0.0
+        }
+
+    @staticmethod
+    def extract_psd_band_stats(psd_band: np.ndarray, total_psd: float) -> dict:
+        """Calcula estadísticas espectrales para una banda de frecuencia."""
+        if psd_band is None or len(psd_band) == 0:
+            return {
+                'power': 0.0, 'mean': 0.0, 'std': 0.0, 'var': 0.0, 'rms': 0.0,
+                'skewness': 0.0, 'kurtosis': 0.0, 'rel': 0.0,
+                'max': 0.0, 'min': 0.0, 'median': 0.0
+            }
+
+        power = float(np.sum(psd_band))
+        sk = float(stats.skew(psd_band))
+        kt = float(stats.kurtosis(psd_band))
+
+        return {
+            'power': power,
+            'mean': float(np.mean(psd_band)),
+            'std': float(np.std(psd_band)),
+            'var': float(np.var(psd_band)),
+            'rms': float(np.sqrt(np.mean(psd_band ** 2))),
+            'skewness': 0.0 if np.isnan(sk) else sk,
+            'kurtosis': 0.0 if np.isnan(kt) else kt,
+            'rel': (power / total_psd) if total_psd > 0 else 0.0,
+            'max': float(np.max(psd_band)),
+            'min': float(np.min(psd_band)),
+            'median': float(np.median(psd_band))
+        }
+
+
+    
     def extract_features(self, signals, channel_names=None, available_channel_names=None,
                           window_size=60, overlap=0.5):
         """
@@ -100,7 +168,6 @@ class EEGFeatureExtractor:
                 window_features[f'{cname}_Tm_max'] = float(np.max(channel_data))
                 window_features[f'{cname}_Tm_min'] = float(np.min(channel_data))
                 window_features[f'{cname}_Tm_median'] = float(np.median(channel_data))
-                window_features[f'{cname}_Tm_range'] = float(np.ptp(channel_data))
                 window_features[f'{cname}_Tm_iqr'] = float(np.percentile(channel_data, 75) - np.percentile(channel_data, 25))
                 window_features[f'{cname}_Tm_entropy'] = float(stats.entropy(np.abs(channel_data) + 1e-12))
                 window_features[f'{cname}_Tm_zero_crossings'] = float(((channel_data[:-1] * channel_data[1:]) < 0).sum())
@@ -161,97 +228,56 @@ class EEGFeatureExtractor:
                     for stat in ('delta_rel', 'theta_rel', 'alpha_rel', 'beta_rel', 'gamma_rel'):
                         window_features[f'{cname}_{stat}'] = 0.0
                 
-                                # --- Wavelet DWT (db4) ---
+                # --- Wavelet DWT (db4) ---
                 try:
                     level = pywt.dwt_max_level(len(channel_data), 'db4')
-                    
-                    coeffs = pywt.wavedec(channel_data, 'db4', level=level)
-                    energies = [float(np.sum(np.asarray(c)**2)) for c in coeffs]
-                    total_w_energy = sum(energies) if sum(energies) > 0 else 1.0
+                    # Opcional: si tus columnas se llaman wA4, conviene fijar level = min(level, 4) o level = 4
+                    coeffs = [np.asarray(c) for c in pywt.wavedec(channel_data, 'db4', level=level)]
+                    total_w_energy = sum(float(np.sum(c ** 2)) for c in coeffs) or 1.0
 
-                    # Adaptamos las llaves para registrar el nivel efectivo real (wA4)
-                    window_features[f'{cname}_wA4_energy'] = energies[0]
-                    window_features[f'{cname}_wA4_rel'] = (energies[0] / total_w_energy)
-                    
-                    # Estadísticas con la Wavelet de Aproximación (Nivel efectivo real)
-                    wA_approx = np.asarray(coeffs[0])
-                    window_features[f'{cname}_wA4_std'] = float(np.std(wA_approx))
-                    window_features[f'{cname}_wA4_mean'] = float(np.mean(wA_approx))
-                    window_features[f'{cname}_wA4_var'] = float(np.var(wA_approx))
-                    window_features[f'{cname}_wA4_rms'] = float(np.sqrt(np.mean(wA_approx**2)))
-                    
-                    # Protección contra NaN para skew y kurtosis en wA4
-                    sk_a = stats.skew(wA_approx)
-                    window_features[f'{cname}_wA4_skewness'] = float(sk_a) if not np.isnan(sk_a) else 0.0
-                    kt_a = stats.kurtosis(wA_approx)
-                    window_features[f'{cname}_wA4_kurtosis'] = float(kt_a) if not np.isnan(kt_a) else 0.0
-                    window_features[f'{cname}_wA4_num_coeffs'] = len(wA_approx)
-                    window_features[f'{cname}_wA4_total_energy'] = total_w_energy
-                    window_features[f'{cname}_wA4_energy_ratio'] = energies[0] / total_w_energy
-                    window_features[f'{cname}_wA4_mean_abs'] = float(np.mean(np.abs(wA_approx)))
-                    window_features[f'{cname}_wA4_max'] = float(np.max(wA_approx))
-                    window_features[f'{cname}_wA4_min'] = float(np.min(wA_approx))
-                    window_features[f'{cname}_wA4_median'] = float(np.median(wA_approx))
-                    window_features[f'{cname}_wA4_iqr'] = float(np.percentile(wA_approx, 75) - np.percentile(wA_approx, 25))
-                    window_features[f'{cname}_wA4_entropy'] = float(stats.entropy(np.abs(wA_approx) + 1e-12))
-                    window_features[f'{cname}_wA4_zero_crossings'] = float(((wA_approx[:-1] * wA_approx[1:]) < 0).sum())
-                    window_features[f'{cname}_wA4_total_energy'] = total_w_energy
-                    
-                    # Rellenamos de forma dinámica los detalles (wD1 a wD5) con todas sus estadísticas
+                    # Aproximación (wA4)
+                    for k, v in self.extract_wavelet_stats(coeffs[0], total_w_energy).items():
+                        window_features[f'{cname}_wA4_{k}'] = v
+
+                    # Detalles (wD1 a wD5)
                     for lvl in range(1, 6):
-                        if lvl <= level:
-                            idx = level - lvl + 1
-                            coef_actual = np.asarray(coeffs[idx])
-                            
-                            # Energía y energía relativa
-                            e = energies[idx]
-                            rel = e / total_w_energy
-                            
-                            # Estadísticas por nivel de detalle
-                            std_d = float(np.std(coef_actual))
-                            mean_d = float(np.mean(coef_actual))
-                            var_d = float(np.var(coef_actual))
-                            rms_d = float(np.sqrt(np.mean(coef_actual**2)))
-                            
-                            # Protección contra NaN para skew y kurtosis en detalles
-                            sk_d = stats.skew(coef_actual)
-                            sk_d = float(sk_d) if not np.isnan(sk_d) else 0.0
-                            kt_d = stats.kurtosis(coef_actual)
-                            kt_d = float(kt_d) if not np.isnan(kt_d) else 0.0
-                        else:
-                            # Si el nivel calculado es menor, rellenamos con 0.0 para mantener la estructura tabular
-                            e, rel, std_d, mean_d, var_d, rms_d, sk_d, kt_d = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-                        
-                        # Guardado dinámico en el diccionario
-                        window_features[f'{cname}_wD{lvl}_energy'] = e
-                        window_features[f'{cname}_wD{lvl}_rel'] = rel
-                        window_features[f'{cname}_wD{lvl}_std'] = std_d
-                        window_features[f'{cname}_wD{lvl}_mean'] = mean_d
-                        window_features[f'{cname}_wD{lvl}_var'] = var_d
-                        window_features[f'{cname}_wD{lvl}_rms'] = rms_d
-                        window_features[f'{cname}_wD{lvl}_skewness'] = sk_d
-                        window_features[f'{cname}_wD{lvl}_kurtosis'] = kt_d
-                        window_features[f'{cname}_wD{lvl}_num_coeffs'] = len(coef_actual) if lvl <= level else 0
-                        window_features[f'{cname}_wD{lvl}_total_energy'] = total_w_energy
-                        window_features[f'{cname}_wD{lvl}_energy_ratio'] = rel
-                        window_features[f'{cname}_wD{lvl}_mean_abs'] = float(np.mean(np.abs(coef_actual))) if lvl <= level else 0.0
-                        window_features[f'{cname}_wD{lvl}_max'] = float(np.max(coef_actual)) if lvl <= level else 0.0
-                        window_features[f'{cname}_wD{lvl}_min'] = float(np.min(coef_actual)) if lvl <= level else 0.0
-                        window_features[f'{cname}_wD{lvl}_median'] = float(np.median(coef_actual)) if lvl <= level else 0.0
-                        window_features[f'{cname}_wD{lvl}_iqr'] = float(np.percentile(coef_actual, 75) - np.percentile(coef_actual, 25)) if lvl <= level else 0.0
-                        window_features[f'{cname}_wD{lvl}_entropy'] = float(stats.entropy(np.abs(coef_actual) + 1e-12)) if lvl <= level else 0.0
-                        window_features[f'{cname}_wD{lvl}_zero_crossings'] = float(((coef_actual[:-1] * coef_actual[1:]) < 0).sum()) if lvl <= level else 0.0
-                        
+                        coef_actual = coeffs[level - lvl + 1] if lvl <= level else None
+                        for k, v in self.extract_wavelet_stats(coef_actual, total_w_energy).items():
+                            window_features[f'{cname}_wD{lvl}_{k}'] = v
+
                 except Exception as e:
                     print(f"[ERROR] Falló extracción Wavelet en canal {cname}: {e}")
-                    # Inicialización limpia en caso de error para evitar inconsistencias en el dataframe final
-                    for stat in ('wA4_energy', 'wA4_rel', 'wA4_std', 'wA4_mean', 'wA4_var', 'wA4_rms', 'wA4_skewness', 'wA4_kurtosis', 'wA4_num_coeffs', 'wA4_total_energy', 'wA4_energy_ratio', 'wA4_mean_abs', 'wA4_max', 'wA4_min', 'wA4_median', 'wA4_range', 'wA4_iqr', 'wA4_entropy', 'wA4_zero_crossings'):
-                        window_features[f'{cname}_{stat}'] = 0.0
+                    empty_stats = self.extract_wavelet_stats(None, 0.0)
+                    for prefix in ['wA4'] + [f'wD{lvl}' for lvl in range(1, 6)]:
+                        for k, v in empty_stats.items():
+                            window_features[f'{cname}_{prefix}_{k}'] = v
+
+                try:
+                    BANDAS = {
+                        'delta': (0.5, 4.0),
+                        'theta': (4.0, 8.0),
+                        'alpha': (8.0, 13.0),
+                        'beta':  (13.0, 30.0),
+                        'gamma': (30.0, 45.0)
+                    }
+                    # 1. Cálculo de PSD con Welch (ajustando nperseg si la ventana es corta)
+                    nperseg = min(len(channel_data), int(self.fs * 2))
+                    freqs, welch_psd = signal.welch(channel_data, fs=self.fs, nperseg=nperseg)
+                    total_psd = float(np.sum(welch_psd))
+
+                    for band_name, (f_low, f_high) in BANDAS.items():
+                        mask = (freqs >= f_low) & (freqs < f_high)
+                        psd_band = welch_psd[mask]
                         
-                    for lvl in range(1, 6):
-                        for stat in ('energy', 'rel', 'std', 'mean', 'var', 'rms', 'skewness', 'kurtosis', 'rel', 'max', 'min', 'median', 'range', 'iqr', 'entropy', 'zero_crossings'):
-                            window_features[f'{cname}_wD{lvl}_{stat}'] = 0.0
-       
+                        for k, v in self.extract_psd_band_stats(psd_band, total_psd).items():
+                            window_features[f'{cname}_WavF_{band_name}_{k}'] = v
+
+                except Exception as e:
+                    print(f"[ERROR] Falló extracción FFT/Welch en canal {cname}: {e}")
+                    empty_psd = self.extract_psd_band_stats(None, 0.0)
+                    for band_name in BANDAS:
+                        for k, v in empty_psd.items():
+                            window_features[f'{cname}_WavF_{band_name}_{k}'] = v
 
                 # --- Welch PSD: Optimizado para Ventanas de 1.5s (192 muestras) ---
                 try:
@@ -483,8 +509,9 @@ def get_feature_sets(all_cols):
                              "beta_rms", "gamma_rms", "beta_skewness", "gamma_skewness",
                              "beta_kurtosis", "gamma_kurtosis"])],
 
-        "Wavelets": [c for c in valid_cols if any(k in c for k in wav_keys)],
+        "Wavelets": [c for c in valid_cols if any(k in c for k in wav_keys) or "_WavF_" in c],
         "Wavelets_Est": [c for c in valid_cols if any(k in c for k in wAD_Est)],
+        "Wavelets_Freq": [c for c in valid_cols if any(k in c for k in ["_WavF_"])],
 
         # Ahora sin mezclarse con las columnas de _welch_
         "Frecuencias_Todas": [c for c in valid_cols if any(b in c for b in bandas_fft)
